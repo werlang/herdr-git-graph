@@ -5820,11 +5820,14 @@ export default class GitGraph extends View {
       .inset_0()
       .on_mouse_down("left", (_e, cx) => {
         this.branchDropdownOpen = false;
-        this.branchDropdownClosedAt = Date.now();
+        // Stop the press from reaching controls underneath (like the toolbar
+        // trigger button, whose on_click would otherwise reopen the menu on release).
+        cx.stop_propagation();
         cx.notify();
       })
       .on_mouse_down("right", (_e, cx) => {
         this.branchDropdownOpen = false;
+        cx.stop_propagation();
         cx.notify();
       })
       // Keep wheel events from also scrolling the commit list under the menu.
@@ -10114,10 +10117,6 @@ export default class GitGraph extends View {
                     : "")
               )
               .on_click((_e, cx) => {
-                // The backdrop closes the menu on mouse down; this click's own
-                // press did that, so don't reopen it on release.
-                // A press held longer than 1 s falls outside this window.
-                if (Date.now() - (this.branchDropdownClosedAt || 0) < 1000) return;
                 this.branchDropdownOpen = !this.branchDropdownOpen;
                 cx.notify();
               })
