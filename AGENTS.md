@@ -22,7 +22,7 @@ The script copies `mods/git-graph` to `~/.config/herdr-app/mods/git-graph` and r
   - Uses `props().folder || props().repo || props().cwd` when provided.
   - Retains user-selected repositories via `this.manualRoot` from `pickFolder()` or a successful clone, so clicking into the graph never resets the repository view. `this.manualOn` keeps the machine for a cloned remote folder; the local picker clears it.
   - A **pinned space is anchored to its pinned location** (`spaces.pinned_locations`): terminals inside the space may `cd` anywhere, but the graph stays on the pinned project.
-  - Unpinned spaces follow: the focused terminal's cwd, the terminal in this mod's own tab (the split partner), the space's folder, any terminal in the space, then the root already resolved.
+  - Unpinned spaces follow the focused terminal's cwd, the active file editor's directory, the terminal in this mod's own tab (the split partner), the space's folder, any terminal in the space, then the root already resolved. The file editor lookup matches a live editor pane and the tab ID in `file-editor.openTabs`.
   - A focus left behind in the previous space (when the selected space has no pane) is ignored, so the panel never reads another space's folder.
   - The resolved location is checked every 100 ms (in memory only): switching spaces reloads the panel at once instead of waiting for the 10 s refresh.
   - Opening the Changes tab or panel (transitioning from hidden or another panel tab to visible) triggers an immediate automatic refresh so git status is fresh on reveal.

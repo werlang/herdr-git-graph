@@ -239,6 +239,13 @@ function statusLabel(status) {
   return { M: "Modified", A: "Added", D: "Deleted", U: "Conflict", R: "Renamed" }[status] || "Changed";
 }
 
+/**
+ * Chooses the directory and machine for Git commands using the active Herdr context.
+ * @param {string | null} manualRoot Repository selected explicitly in the graph.
+ * @param {string | null} currentRoot Last repository resolved by Git.
+ * @param {string | null} manualOn Machine for the explicitly selected repository.
+ * @returns {{ cwd: string | null, on: string | null }}
+ */
 function resolveLocation(manualRoot, currentRoot, manualOn = null) {
   if (manualRoot) {
     return { cwd: manualRoot, on: manualOn };
@@ -265,10 +272,12 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
   const pinnedLoc = (shared("spaces.pinned_locations") ?? {})[space?.id];
   if (pinnedLoc) return { cwd: pinnedLoc, on };
 
+  const allPanes = panes();
+
   // 1. The terminal you are looking at: the graph follows it, unless it is
   //    already inside the repo on screen.
   const normAlias = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/Documents\/Workspaces(?=\/|$)/, "/workspaces");
-  const focusedPane = mine && f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  const focusedPane = mine && f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
   const focusedCwd = focusedPane?.cwd || (mine && f?.terminal ? f?.cwd : null);
   if (focusedCwd) {
     if (currentRoot) {
@@ -284,8 +293,23 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
     return { cwd: focusedCwd, on };
   }
 
-  // 2. The terminal in this mod's own tab: the pane it was split beside.
-  const activeTabPane = mine ? panes().find((p) => p.tab === f?.tab && p.cwd && !p.mod) : null;
+  // 2. Editor panes have no cwd. Use the active tab's registered file so Git
+  //    can find its repository even when the workspace was opened at home.
+  const editorTab = space?.tabs?.find((tab) => tab.active);
+  if (editorTab && allPanes.some((pane) => pane.tab === editorTab.id && pane.mod === FILE_EDITOR_MOD)) {
+    const openTabs = shared("file-editor.openTabs") ?? {};
+    const entry = Object.values(openTabs).find((tab) => tab?.tabId === editorTab.id);
+    if (entry) {
+      const filePath = resolveRepoPath(entry.root, entry.file);
+      if (entry.file && filePath.startsWith("/")) {
+        const fileFolder = filePath.slice(0, Math.max(1, filePath.lastIndexOf("/")));
+        return { cwd: computeEffectiveRoot(currentRoot, fileFolder), on };
+      }
+    }
+  }
+
+  // 3. The terminal in this mod's own tab: the pane it was split beside.
+  const activeTabPane = mine ? allPanes.find((p) => p.tab === f?.tab && p.cwd && !p.mod) : null;
   if (activeTabPane?.cwd) {
     if (currentRoot) {
       if (activeTabPane.cwd === currentRoot || activeTabPane.cwd.startsWith(currentRoot + "/")) {
@@ -300,15 +324,15 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
     return { cwd: activeTabPane.cwd, on };
   }
 
-  // 3. The space itself.
+  // 4. The space itself.
   if (space?.folder) return { cwd: space.folder, on };
 
-  // 4. Any terminal in the space.
+  // 5. Any terminal in the space.
   const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
-  const activeSpacePane = panes().find((p) => tabIds.has(p.tab) && p.cwd && !p.mod);
+  const activeSpacePane = allPanes.find((p) => tabIds.has(p.tab) && p.cwd && !p.mod);
   if (activeSpacePane?.cwd) return { cwd: activeSpacePane.cwd, on };
 
-  // 5. Last resort: a root already resolved for this view.
+  // 6. Last resort: a root already resolved for this view.
   if (currentRoot) return { cwd: currentRoot, on };
 
   return { cwd: null, on };
