@@ -237,3 +237,10 @@ When the optional `worktree-plus` mod from `herdr-space-actions` is installed, t
 - **Delete Branch and Worktree…** runs only when the branch is fully merged into HEAD. It closes the checkout's space, removes the worktree without `--force`, then runs `git branch -d`. Uncommitted changes make git refuse the removal, and the dialog shows why.
 
 Without the mod, these items behave as before: checkout uses git, and **Delete Branch…** deletes only the branch.
+
+## License
+
+MIT © 2026 [Pablo Werlang](https://github.com/werlang). See [`LICENSE`](LICENSE).
+
+Bundled third-party assets keep their own licenses; see the credits above and the
+`LICENSE.txt` files next to them.
