@@ -432,31 +432,49 @@ export function fileEditorTabTarget(
 export const DIFF_TABS_KEY = "git-graph.diffTabs";
 
 /**
- * Builds the identity of one diff: repository, kind, commit and file. The
- * separator cannot appear in a path, so two different diffs never share a key.
+ * Normalises the side of a working-tree diff. A commit diff has no side.
+ *
+ * @param {"worktree" | "commit" | string | null | undefined} kind
+ * @param {"staged" | "unstaged" | string | null | undefined} side
+ * @returns {"staged" | "unstaged" | ""}
+ */
+export function diffSide(kind, side) {
+  if (kind === "commit") return "";
+  return side === "staged" ? "staged" : "unstaged";
+}
+
+/**
+ * Builds the identity of one diff: machine, repository, kind, commit, file and
+ * index side. The separator cannot appear in a path, so two different diffs
+ * never share a key. Staged Changes and Changes for one path are different
+ * diffs and must never reuse each other's tab.
  *
  * @param {string | null | undefined} root
  * @param {"worktree" | "commit" | string | null | undefined} kind
  * @param {string | null | undefined} hash
  * @param {string | null | undefined} file
+ * @param {{ side?: "staged" | "unstaged" | null, on?: string | null }} [options]
  * @returns {string}
  */
-export function diffTabKey(root, kind, hash, file) {
+export function diffTabKey(root, kind, hash, file, options = {}) {
   const normRoot = typeof root === "string" ? root.replace(/\\/g, "/").replace(/\/+$/, "") : "";
   const normKind = kind === "commit" ? "commit" : "worktree";
   const normHash = normKind === "commit" && typeof hash === "string" ? hash : "";
   const normFile = typeof file === "string" ? file.replace(/\\/g, "/").replace(/^\/+/, "") : "";
-  return [normRoot, normKind, normHash, normFile].join("\u001f");
+  const normOn = typeof options.on === "string" ? options.on : "";
+  const side = diffSide(normKind, options.side);
+  return [normOn, normRoot, normKind, normHash, normFile, side].join("\u001f");
 }
 
 /**
  * Resolves the tab that should show one diff.
  *
- * A diff is identified by its repository, kind, commit and full path, so two
- * files that only share a basename (for example `src/app.js` and `lib/app.js`)
- * never reuse each other's tab. The live tab recorded in
- * `shared("git-graph.diffTabs")` is reused only when that exact diff matches.
- * New tabs fall back to a collision-free name: the basename, then the
+ * A diff is identified by its machine, repository, kind, commit, full path and
+ * index side, so two files that only share a basename (for example
+ * `src/app.js` and `lib/app.js`) never reuse each other's tab, and neither do
+ * Staged Changes and Changes for one partly staged file. The live tab recorded
+ * in `shared("git-graph.diffTabs")` is reused only when that exact diff
+ * matches. New tabs fall back to a collision-free name: the basename, then the
  * containing directory, then a numeric suffix.
  *
  * @param {string | null | undefined} root
@@ -464,6 +482,8 @@ export function diffTabKey(root, kind, hash, file) {
  * @param {{
  *   kind?: "worktree" | "commit",
  *   hash?: string | null,
+ *   side?: "staged" | "unstaged" | null,
+ *   on?: string | null,
  *   activeTabs?: Array<{ id: string, name: string, settled?: boolean }>,
  *   openTabs?: Record<string, { tabId?: string, tabName?: string }>,
  *   gitGraphTabIds?: Set<string> | string[] | null,
@@ -475,7 +495,9 @@ export function diffTabTarget(root, file, options = {}) {
   const normFile = typeof file === "string" ? file.replace(/\\/g, "/").replace(/^\/+/, "") : "";
   const kind = options.kind === "commit" ? "commit" : "worktree";
   const hash = kind === "commit" && typeof options.hash === "string" ? options.hash : "";
-  const diffKey = diffTabKey(normRoot, kind, hash, normFile);
+  const side = diffSide(kind, options.side);
+  const on = typeof options.on === "string" ? options.on : "";
+  const diffKey = diffTabKey(normRoot, kind, hash, normFile, { side, on });
 
   const liveTabs = Array.isArray(options.activeTabs)
     ? options.activeTabs.filter((tab) => tab && !tab.settled)
@@ -508,8 +530,10 @@ export function diffTabTarget(root, file, options = {}) {
         entry: {
           ...recorded,
           root: normRoot || null,
+          on: on || null,
           kind,
           hash: hash || null,
+          side: side || null,
           file: normFile,
           tabId: matched.id,
           tabName: matched.name,
@@ -524,9 +548,10 @@ export function diffTabTarget(root, file, options = {}) {
 
   const base = normFile.split("/").pop() || normFile;
   const suffix = hash ? ` (${hash.slice(0, 7)})` : "";
+  const sideSuffix = side === "staged" ? " (staged)" : "";
   const dir = normFile.includes("/") ? normFile.slice(0, normFile.lastIndexOf("/")) : "";
-  const baseName = `Diff · ${base}${suffix}`;
-  const qualified = dir ? `Diff · ${dir}/${base}${suffix}` : baseName;
+  const baseName = `Diff · ${base}${suffix}${sideSuffix}`;
+  const qualified = dir ? `Diff · ${dir}/${base}${suffix}${sideSuffix}` : baseName;
   const hasCollision = (name) => liveTabs.some((tab) => tab.name === name);
   let tabName = baseName;
   if (hasCollision(baseName)) {
@@ -543,7 +568,7 @@ export function diffTabTarget(root, file, options = {}) {
     existingTabId: null,
     tabName,
     diffKey,
-    entry: { root: normRoot || null, kind, hash: hash || null, file: normFile, tabName },
+    entry: { root: normRoot || null, on: on || null, kind, hash: hash || null, side: side || null, file: normFile, tabName },
   };
 }
 
@@ -3143,26 +3168,99 @@ export function resolvePeekTransition(isPeeking, wasPeeking) {
 /**
  * Reads one `git status --porcelain=v1` XY code into the index side (X) and
  * the working-tree side (Y). `inHead` is false when HEAD has no copy of the
- * path (untracked, staged as new, or a conflict whose "ours" side is absent),
- * so discarding it deletes the file instead of restoring it.
+ * path (untracked, staged as new, intent-to-add, or a conflict whose "ours"
+ * side is absent), so discarding it deletes the file instead of restoring it.
+ *
+ * AA is special: both sides added the same path, so HEAD holds our added
+ * version even though the porcelain X side says "A". AU cannot be inferred
+ * from the code (a directory/file conflict renames our file), so callers that
+ * discard a conflicted path always confirm the real HEAD copy themselves.
  *
  * @param {string} xy
  */
 export function workingTreeState(xy) {
-  const x = xy[0] || " ";
-  const y = xy[1] || " ";
-  const fresh = xy === "??";
-  const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+  const code = String(xy ?? "");
+  const x = code[0] || " ";
+  const y = code[1] || " ";
+  const fresh = code === "??";
+  const ignored = code === "!!";
+  // ` A` is a normal intent-to-add; `DA` is an intent-to-add over a path whose
+  // index entry is a deletion (git rm, then recreate and git add -N). Both
+  // carry an empty index blob and must never be treated as restorable content.
+  const intentToAdd = code === " A" || code === "DA";
+  const conflict = code.includes("U") || code === "AA" || code === "DD";
   const letter = (c) => (c === "D" ? "D" : c === "A" ? "A" : "M");
+  const oursAdded = code === "AA";
   return {
     fresh,
+    ignored,
+    intentToAdd,
     conflict,
-    staged: !fresh && !conflict && x !== " ",
-    unstaged: fresh || conflict || y !== " ",
-    inHead: !(fresh || x === "A" || xy === "DD" || xy === "DU" || xy === "UA"),
-    indexStatus: conflict ? "U" : letter(x),
-    worktreeStatus: conflict ? "U" : fresh ? "A" : letter(y),
+    staged: !fresh && !ignored && !conflict && x !== " ",
+    unstaged: fresh || conflict || (!ignored && y !== " "),
+    inHead:
+      oursAdded ||
+      !(fresh || ignored || intentToAdd || x === "A" || code === "DD" || code === "DU" || code === "UA"),
+    indexStatus: ignored ? " " : conflict ? "U" : letter(x),
+    worktreeStatus: ignored ? " " : conflict ? "U" : fresh ? "A" : letter(y),
   };
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z` output into entries that keep the raw
+ * XY code, path and split side state. `--untracked-files=all` lists each
+ * untracked file instead of one collapsed directory.
+ *
+ * @param {string} stdout
+ * @returns {Array<{ xy: string, path: string, raw: string, state: ReturnType<typeof workingTreeState> }>}
+ */
+export function parseStatusEntries(stdout) {
+  const entries = [];
+  for (const raw of String(stdout ?? "").split("\0")) {
+    if (!raw) continue;
+    const xy = raw.slice(0, 2);
+    const path = raw.length > 3 ? raw.slice(3) : "";
+    if (!path) continue;
+    entries.push({ xy, path, raw, state: workingTreeState(xy) });
+  }
+  return entries;
+}
+
+/**
+ * Reads gitlink (submodule) paths from `git ls-files --stage -z` output.
+ * A mode of 160000 marks a gitlink: staging or restoring it moves a commit
+ * pointer, not project files, so batch staging/discarding leaves it alone.
+ *
+ * @param {string} stdout
+ * @returns {Set<string>}
+ */
+export function parseGitlinks(stdout) {
+  const links = new Set();
+  for (const entry of String(stdout ?? "").split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = entry.slice(0, tab).trim().split(/\s+/);
+    const path = entry.slice(tab + 1);
+    if (meta[0] === "160000" && path) links.add(path);
+  }
+  return links;
+}
+
+/**
+ * Whether a repository-relative path is a gitlink or lives inside one.
+ *
+ * @param {string} path
+ * @param {Iterable<string>} gitlinks
+ * @returns {boolean}
+ */
+export function isGitlinkPath(path, gitlinks) {
+  const norm = normalizeCheckoutPath(path);
+  if (!norm) return false;
+  for (const link of gitlinks ?? []) {
+    const target = normalizeCheckoutPath(link);
+    if (target && (norm === target || norm.startsWith(target + "/"))) return true;
+  }
+  return false;
 }
 
 /**
@@ -3191,55 +3289,448 @@ export function stageArgs(path) {
   return [LITERAL, "add", "--", path];
 }
 
-/** Unstages one path; before the first commit there is no HEAD to restore from. */
+/**
+ * Unstages one path; before the first commit there is no HEAD to restore from.
+ * `-f` is required for an AM file (staged content differs from the worktree)
+ * and only touches the index, so the bytes currently on disk stay untouched.
+ */
 export function unstageArgs(path, hasHead) {
   return hasHead
     ? [LITERAL, "restore", "--staged", "--", path]
-    : [LITERAL, "rm", "--cached", "--quiet", "--", path];
+    : [LITERAL, "rm", "--cached", "--quiet", "-f", "--", path];
 }
 
 /**
  * Discards every change to one path. Untracked files are cleaned, paths HEAD
- * does not have are removed from the index and the disk, and everything else
- * is restored in both the index and the working tree from HEAD.
+ * does not have are removed from the index, and everything else is restored
+ * in both the index and the working tree from HEAD.
+ *
+ * `inHead` must come from an explicit HEAD lookup when the porcelain code is
+ * ambiguous (AA/AU/UU/DD/DU/UA): the porcelain letters describe both parents,
+ * not the HEAD commit the restore reads.
  *
  * @param {string} path
  * @param {ReturnType<typeof workingTreeState>} state
+ * @param {{ inHead?: boolean }} [options]
  * @returns {{ args: string[], deletes: boolean }}
  */
-export function discardFileArgs(path, state) {
+export function discardFileArgs(path, state, { inHead = state.inHead } = {}) {
   if (state.fresh) return { args: [LITERAL, "clean", "-f", "--", path], deletes: true };
-  if (!state.inHead) return { args: [LITERAL, "rm", "-f", "--quiet", "--", path], deletes: true };
+  if (!inHead) return { args: [LITERAL, "rm", "-f", "--quiet", "--", path], deletes: true };
   return {
     args: [LITERAL, "restore", "--source=HEAD", "--staged", "--worktree", "--", path],
     deletes: false,
   };
 }
 
-/** Stages every change in the working tree, untracked files and deletions included. */
-export function stageAllArgs() {
-  return ["add", "--all"];
+/**
+ * Plans Stage All from a fresh full status. Worktree deletions use
+ * `git rm --cached` instead of `git add -- <path>`: when a tracked file was
+ * deleted from disk and a directory with an embedded repository now occupies
+ * the same name, `git add -- ancestor` walks that directory and records a
+ * gitlink. `git rm --cached` only removes the tracked file from the index.
+ *
+ * Already-staged deletions (`D `) need no command; untracked embedded
+ * repository roots, linked worktrees and gitlinks are skipped.
+ *
+ * @param {Array<{ xy?: string, path?: string, state?: ReturnType<typeof workingTreeState> }>} entries
+ * @param {{ linkedWorktreePrefixes?: string[], gitlinks?: Iterable<string>, chunkSize?: number }} [options]
+ * @returns {{ steps: string[][], add: string[], remove: string[], paths: string[] }}
+ */
+export function stageAllPlan(entries, {
+  linkedWorktreePrefixes: prefixes = [],
+  gitlinks = [],
+  chunkSize = 100,
+} = {}) {
+  const actions = new Map();
+  for (const entry of entries ?? []) {
+    const path = typeof entry?.path === "string" ? entry.path : "";
+    if (!path) continue;
+    const xy = typeof entry?.xy === "string" ? entry.xy : "??";
+    const state = entry?.state ?? workingTreeState(xy);
+    if (state.ignored || xy === "!!") continue;
+    if (path.endsWith("/") || isLinkedWorktreePath(path, prefixes) || isGitlinkPath(path, gitlinks)) continue;
+
+    const current = actions.get(path) ?? { add: false, remove: false };
+    if (xy[1] === "D") {
+      // The worktree path is gone (or replaced by a directory): stage the
+      // deletion explicitly, never by adding the path.
+      current.remove = true;
+    } else if (xy !== "D ") {
+      // D  is already a staged deletion; everything else has worktree content
+      // (or an untracked file) to stage.
+      current.add = true;
+    }
+    actions.set(path, current);
+  }
+
+  const add = [];
+  const remove = [];
+  for (const [path, action] of actions) {
+    if (action.remove) remove.push(path);
+    else if (action.add) add.push(path);
+  }
+
+  const size = Math.max(1, Number(chunkSize) || 100);
+  const addPaths = sortedUnique(add);
+  const removePaths = sortedUnique(remove);
+  const steps = [];
+  for (let i = 0; i < removePaths.length; i += size) {
+    steps.push([LITERAL, "rm", "--cached", "--quiet", "--", ...removePaths.slice(i, i + size)]);
+  }
+  for (let i = 0; i < addPaths.length; i += size) {
+    steps.push([LITERAL, "add", "--", ...addPaths.slice(i, i + size)]);
+  }
+  return { steps, add: addPaths, remove: removePaths, paths: sortedUnique([...addPaths, ...removePaths]) };
 }
 
 /** Unstages everything. Run from the repository root. */
 export function unstageAllArgs(hasHead) {
-  return hasHead ? ["restore", "--staged", "--", "."] : ["rm", "-r", "--cached", "--quiet", "--", "."];
+  return hasHead
+    ? ["restore", "--staged", "--", "."]
+    : ["rm", "-r", "--cached", "--quiet", "-f", "--", "."];
+}
+
+/** @param {string[]} values */
+function sortedUnique(values) {
+  return [...new Set(values.filter(Boolean))].sort();
+}
+
+/** @param {string} a @param {string} b */
+function pathsCollide(a, b) {
+  const left = normalizeCheckoutPath(a);
+  const right = normalizeCheckoutPath(b);
+  if (!left || !right) return false;
+  return left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
 }
 
 /**
- * The git commands that discard every change, in order. Unstaging first turns
- * newly added files into untracked ones, so they are kept unless
- * `deleteUntracked` asks for `git clean -fd`. Run from the repository root.
+ * Plans Discard All without touching Git or disk. The caller passes the full
+ * `git status --porcelain=v1 -z --ignored=matching` entries, the real HEAD
+ * paths, gitlinks and nested worktree prefixes. The plan is explicit:
  *
- * @param {{ hasHead: boolean, hasStaged: boolean, hasTracked: boolean, deleteUntracked: boolean }} options
- * @returns {string[][]}
+ * - tracked HEAD paths are restored one by one with `git restore`;
+ * - staged new paths are unstaged and kept;
+ * - intent-to-add entries (` A`, or `DA` over a deletion) leave the index
+ *   with `git rm --cached -f`, which preserves every byte on disk;
+ * - untracked paths are kept unless `deleteUntracked` is on, and then only
+ *   the exact confirmed untracked files are passed to `git clean` (never a
+ *   global `clean`, never ignored, submodule or nested-repository paths);
+ * - a path collision between an untracked/ignored path and a path that must
+ *   be restored blocks the whole plan before the index or disk changes;
+ * - an intent-to-add path that overlaps a restore target (`DA` on a tracked
+ *   path, or a parent/child overlap) blocks the whole plan, because restoring
+ *   would overwrite the intent bytes.
+ *
+ * The signature changes whenever the set of paths, sides or untracked files
+ * changes, so a second plan can be compared before executing anything.
+ *
+ * @param {Array<{ xy?: string, path?: string, state?: ReturnType<typeof workingTreeState> }>} entries
+ * @param {{
+ *   hasHead?: boolean,
+ *   headPaths?: Set<string> | string[] | null,
+ *   linkedWorktreePrefixes?: string[],
+ *   gitlinks?: Iterable<string>,
+ *   deleteUntracked?: boolean,
+ * }} [options]
+ * @returns {{
+ *   steps: string[][],
+ *   restore: string[],
+ *   unstage: string[],
+ *   intent: string[],
+ *   delete: string[],
+ *   keep: string[],
+ *   untracked: string[],
+ *   ignored: string[],
+ *   excluded: string[],
+ *   collisions: Array<{ restore: string, blocker: string, ignored: boolean }>,
+ *   intentCollisions: Array<{ path: string, restore: string }>,
+ *   blocked: string | null,
+ *   signature: string,
+ *   counts: { tracked: number, stagedNew: number, untracked: number, ignored: number, intent: number, excluded: number },
+ * }}
  */
-export function discardAllArgs({ hasHead, hasStaged, hasTracked, deleteUntracked }) {
+export function discardAllPlan(entries, {
+  hasHead = true,
+  headPaths = null,
+  linkedWorktreePrefixes: prefixes = [],
+  gitlinks = [],
+  deleteUntracked = false,
+} = {}) {
+  const headSet =
+    headPaths instanceof Set
+      ? headPaths
+      : new Set(Array.isArray(headPaths) ? headPaths : []);
+  const hasHeadSet = headPaths instanceof Set || Array.isArray(headPaths);
+  const restore = [];
+  const unstage = [];
+  const intent = [];
+  const intentRestoreTargets = [];
+  const keep = [];
+  const untracked = [];
+  const ignored = [];
+  const excluded = [];
+  const counts = { tracked: 0, stagedNew: 0, untracked: 0, ignored: 0, intent: 0, excluded: 0 };
+
+  for (const entry of entries ?? []) {
+    const path = typeof entry?.path === "string" ? entry.path : "";
+    if (!path) continue;
+    const xy = typeof entry?.xy === "string" ? entry.xy : "??";
+    const state = entry?.state ?? workingTreeState(xy);
+
+    // Ignored files are never touched. A nested repository root also carries
+    // a trailing slash; it and every gitlink stay out of the plan entirely.
+    if (state.ignored || xy === "!!") {
+      ignored.push(path);
+      continue;
+    }
+    if (path.endsWith("/") || isLinkedWorktreePath(path, prefixes) || isGitlinkPath(path, gitlinks)) {
+      excluded.push(path);
+      continue;
+    }
+    if (state.fresh || xy === "??") {
+      untracked.push(path);
+      continue;
+    }
+    // Intent-to-add has an empty index entry but no HEAD content. It must be
+    // removed from the index (`git rm --cached -f`) while keeping the bytes
+    // on disk. A `DA` entry (index deletion plus git add -N) is also an intent
+    // overlay: when the same path exists in HEAD it collides with the restore
+    // below, so the whole plan blocks instead of overwriting user bytes.
+    if (state.intentToAdd || xy === " A" || xy === "DA") {
+      intent.push(path);
+      // DA (or any intent overlay on a HEAD path) would be overwritten by a
+      // later restore, so remember it as a restore target for collision
+      // detection without scheduling an actual restore.
+      if (hasHead && (hasHeadSet ? headSet.has(path) : xy === "DA")) intentRestoreTargets.push(path);
+      continue;
+    }
+
+    const inHead = hasHead && (hasHeadSet ? headSet.has(path) : Boolean(state.inHead));
+    const staged = state.staged || state.conflict;
+    if (inHead) {
+      restore.push(path);
+    } else if (staged || state.conflict) {
+      // New in the index (A, AM, or a conflict whose ours side is absent):
+      // unstaging preserves the file, and a later clean only removes it when
+      // the caller explicitly confirmed that exact untracked path.
+      unstage.push(path);
+    } else {
+      keep.push(path);
+    }
+  }
+
+  counts.tracked = restore.length;
+  counts.stagedNew = unstage.length;
+  counts.untracked = untracked.length;
+  counts.ignored = ignored.length;
+  counts.intent = intent.length;
+  counts.excluded = excluded.length;
+
+  const collisions = [];
+  for (const path of restore) {
+    for (const blocker of [...untracked, ...ignored]) {
+      if (pathsCollide(path, blocker)) {
+        collisions.push({ restore: path, blocker, ignored: ignored.includes(blocker) });
+      }
+    }
+  }
+  // An intent-to-add entry carries an empty blob in the index, so a restore
+  // of the same (or an overlapping) HEAD path would replace the bytes the
+  // person just staged with -N. Block before touching either side.
+  const intentCollisions = [];
+  for (const path of intent) {
+    for (const target of [...restore, ...intentRestoreTargets]) {
+      if (pathsCollide(path, target)) intentCollisions.push({ path, restore: target });
+    }
+  }
+
+  const ignoredCollision = collisions.some((collision) => collision.ignored);
+  const untrackedCollision = collisions.some((collision) => !collision.ignored);
+  const deletePaths = deleteUntracked ? sortedUnique(untracked) : [];
+
+  let blocked = null;
+  if (ignoredCollision) {
+    blocked =
+      "An ignored file occupies a path that must be restored. Move it away and retry; ignored files are never deleted.";
+  } else if (intentCollisions.length > 0) {
+    blocked =
+      "An intent-to-add path overlaps a path that must be restored. Move it away or unstage it first; its bytes are kept.";
+  } else if (untrackedCollision && !deleteUntracked) {
+    blocked =
+      "Untracked files occupy paths that must be restored. Turn on deleting untracked files or move them away first.";
+  }
+
   const steps = [];
-  if (hasStaged) steps.push(unstageAllArgs(hasHead));
-  if (hasHead && hasTracked) steps.push(["restore", "--worktree", "--", "."]);
-  if (deleteUntracked) steps.push(["clean", "-f", "-d", "--", "."]);
-  return steps;
+  if (!blocked) {
+    const chunk = (values) => {
+      const unique = sortedUnique(values);
+      const chunks = [];
+      for (let i = 0; i < unique.length; i += 100) chunks.push(unique.slice(i, i + 100));
+      return chunks;
+    };
+    for (const paths of chunk(deletePaths)) {
+      steps.push([LITERAL, "clean", "-f", "-d", "--", ...paths]);
+    }
+    for (const paths of chunk(intent)) {
+      // Remove the empty intent entry without touching the worktree bytes.
+      steps.push([LITERAL, "rm", "--cached", "--quiet", "-f", "--", ...paths]);
+    }
+    for (const paths of chunk(unstage)) {
+      steps.push(
+        hasHead
+          ? [LITERAL, "restore", "--staged", "--", ...paths]
+          : [LITERAL, "rm", "--cached", "--quiet", "-f", "--", ...paths]
+      );
+    }
+    for (const paths of chunk(restore)) {
+      steps.push([LITERAL, "restore", "--source=HEAD", "--staged", "--worktree", "--", ...paths]);
+    }
+  }
+
+  const signature = JSON.stringify({
+    hasHead: Boolean(hasHead),
+    deleteUntracked: Boolean(deleteUntracked),
+    restore: sortedUnique(restore),
+    unstage: sortedUnique(unstage),
+    intent: sortedUnique(intent),
+    delete: sortedUnique(deletePaths),
+    keep: sortedUnique(keep),
+    untracked: sortedUnique(untracked),
+    ignored: sortedUnique(ignored),
+    excluded: sortedUnique(excluded),
+    blocked,
+  });
+
+  return {
+    steps,
+    restore: sortedUnique(restore),
+    unstage: sortedUnique(unstage),
+    intent: sortedUnique(intent),
+    delete: deletePaths,
+    keep: sortedUnique(keep),
+    untracked: sortedUnique(untracked),
+    ignored: sortedUnique(ignored),
+    excluded: sortedUnique(excluded),
+    collisions,
+    intentCollisions,
+    blocked,
+    signature,
+    counts,
+  };
+}
+
+/**
+ * Whether a Discard All dialog still belongs to the repository and machine it
+ * was opened on. A modal must not discard files in another checkout after a
+ * space/repository switch.
+ *
+ * @param {{ root?: string | null, on?: string | null } | null} dialog
+ * @param {string | null | undefined} root
+ * @param {string | null | undefined} on
+ * @returns {boolean}
+ */
+export function discardDialogMatches(dialog, root, on) {
+  if (!dialog) return false;
+  return dialog.root === (root ?? null) && dialog.on === (on ?? null);
+}
+
+/**
+ * The diff a Staged Changes row opens compares HEAD with the index, while a
+ * Changes row compares the index with the working tree. Untracked files have
+ * no index entry and are synthesized by the caller.
+ *
+ * @param {string} path
+ * @param {{ side?: "staged" | "unstaged", hasHead?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function worktreeDiffArgs(path, { side = "unstaged", hasHead = true } = {}) {
+  return side === "staged"
+    ? [LITERAL, "diff", "--cached", ...(hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path]
+    : [LITERAL, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", path];
+}
+
+/**
+ * A stable key for one Amend load. Changing the checkout, machine or HEAD
+ * invalidates it, so a late response can never write into a different commit.
+ *
+ * @param {string | null | undefined} root
+ * @param {string | null | undefined} on
+ * @param {string | null | undefined} hash
+ * @returns {{ root: string | null, on: string | null, hash: string } | null}
+ */
+export function amendTarget(root, on, hash) {
+  if (typeof hash !== "string" || !hash) return null;
+  return { root: root ?? null, on: on ?? null, hash };
+}
+
+/**
+ * Whether an Amend response/target still belongs to the current repository,
+ * machine and HEAD commit.
+ *
+ * @param {{ root: string | null, on: string | null, hash: string } | null} target
+ * @param {{ root?: string | null, on?: string | null, hash?: string | null } | null} context
+ * @returns {boolean}
+ */
+export function amendTargetMatches(target, context) {
+  if (!target || !context) return false;
+  return (
+    target.root === (context.root ?? null) &&
+    target.on === (context.on ?? null) &&
+    target.hash === (context.hash ?? null)
+  );
+}
+
+/**
+ * Why the commit button is disabled, or null when it can run. While Amend is
+ * still loading HEAD's message the button is always blocked, and an Amend
+ * whose target no longer matches the current HEAD is rejected rather than
+ * committing the wrong message.
+ *
+ * @param {{
+ *   amend?: boolean,
+ *   amendLoading?: boolean,
+ *   amendTarget?: { root: string | null, on: string | null, hash: string } | null,
+ *   context?: { root?: string | null, on?: string | null, hash?: string | null } | null,
+ *   hasHead?: boolean,
+ *   stagedCount?: number,
+ *   message?: string,
+ * }} [options]
+ * @returns {string | null}
+ */
+export function commitBlockerReason({
+  amend = false,
+  amendLoading = false,
+  amendTarget: target = null,
+  context = null,
+  hasHead = true,
+  stagedCount = 0,
+  message = "",
+} = {}) {
+  if (amendLoading) return "Loading HEAD commit message…";
+  if (amend && !hasHead) return "Nothing to amend yet";
+  if (amend && !amendTargetMatches(target, context)) {
+    return "HEAD or repository changed; turn Amend on again";
+  }
+  if (!amend && Number(stagedCount) <= 0) return "Stage changes to commit";
+  if (!String(message ?? "").trim()) return "Enter a commit message";
+  return null;
+}
+
+/**
+ * The commit box's disabled hint, enabled state and button label.
+ *
+ * @param {Parameters<typeof commitBlockerReason>[0] & { busy?: boolean }} [options]
+ * @returns {{ blocker: string | null, enabled: boolean, label: string }}
+ */
+export function commitBoxState(options = {}) {
+  const blocker = commitBlockerReason(options);
+  const amendLoading = Boolean(options.amendLoading);
+  return {
+    blocker,
+    enabled: !blocker && !options.busy,
+    label: amendLoading ? "Loading…" : options.busy ? "Working…" : options.amend ? "Amend" : "Commit",
+  };
 }
 
 /**
