@@ -14,7 +14,6 @@ import {
   logArgs,
   tagArgs,
   deleteTagArgs,
-  discardFileArgs,
   pushTagArgs,
   deleteRemoteTagArgs,
   lsRemoteTagArgs,
@@ -83,8 +82,398 @@ import {
   contextMenuPosition,
   isPeekingTerminal,
   resolvePeekTransition,
+  workingTreeState,
+  parseStatusEntries,
+  parseNumstat,
+  parseGitlinks,
+  isGitlinkPath,
+  stageArgs,
+  unstageArgs,
+  unstageAllArgs,
+  stageAllPlan,
+  discardFileArgs,
+  discardAllPlan,
+  discardDialogMatches,
+  worktreeDiffArgs,
+  amendTarget,
+  amendTargetMatches,
+  commitBlockerReason,
+  commitBoxState,
+  commitArgs,
   hasWorktreeWatchChange,
 } from "../mods/git-graph/git-logic.js";
+
+test("workingTreeState: splits index, worktree, conflicts and intent-to-add", () => {
+  assert.deepEqual(workingTreeState("MM"), {
+    fresh: false,
+    ignored: false,
+    intentToAdd: false,
+    conflict: false,
+    staged: true,
+    unstaged: true,
+    inHead: true,
+    indexStatus: "M",
+    worktreeStatus: "M",
+  });
+  const untracked = workingTreeState("??");
+  assert.equal(untracked.staged, false);
+  assert.equal(untracked.unstaged, true);
+  assert.equal(untracked.inHead, false);
+  assert.equal(untracked.worktreeStatus, "A");
+
+  const added = workingTreeState("A ");
+  assert.equal(added.staged, true);
+  assert.equal(added.unstaged, false);
+  assert.equal(added.inHead, false);
+
+  const intent = workingTreeState(" A");
+  assert.equal(intent.intentToAdd, true);
+  assert.equal(intent.staged, false);
+  assert.equal(intent.unstaged, true);
+  assert.equal(intent.inHead, false);
+
+  const da = workingTreeState("DA");
+  assert.equal(da.intentToAdd, true);
+  assert.equal(da.staged, true);
+  assert.equal(da.unstaged, true);
+  assert.equal(da.inHead, false);
+
+  assert.equal(workingTreeState(" D").worktreeStatus, "D");
+  assert.equal(workingTreeState("D ").indexStatus, "D");
+  const conflict = workingTreeState("UU");
+  assert.equal(conflict.staged, false);
+  assert.equal(conflict.unstaged, true);
+  assert.equal(conflict.inHead, true);
+  assert.equal(conflict.indexStatus, "U");
+  assert.equal(workingTreeState("DU").inHead, false);
+  assert.equal(workingTreeState("UA").inHead, false);
+  // AA holds our added version at the same path, so HEAD has it. AU cannot
+  // be inferred (directory/file conflicts rename the path); callers confirm
+  // the real HEAD copy before choosing restore vs delete.
+  assert.equal(workingTreeState("AA").inHead, true);
+  assert.equal(workingTreeState("AU").inHead, false);
+
+  const ignored = workingTreeState("!!");
+  assert.equal(ignored.ignored, true);
+  assert.equal(ignored.staged, false);
+  assert.equal(ignored.unstaged, false);
+  assert.equal(ignored.inHead, false);
+});
+
+test("parseStatusEntries and parseNumstat: keep exact paths and sides", () => {
+  const entries = parseStatusEntries("MM a.txt\u0000?? dir/new file.txt\u0000 A intent.txt\u0000!! ignored.txt\u0000");
+  assert.deepEqual(entries.map((entry) => [entry.xy, entry.path]), [
+    ["MM", "a.txt"],
+    ["??", "dir/new file.txt"],
+    [" A", "intent.txt"],
+    ["!!", "ignored.txt"],
+  ]);
+  assert.equal(entries[1].state.fresh, true);
+  assert.equal(entries[2].state.intentToAdd, true);
+  assert.equal(entries[3].state.ignored, true);
+
+  const stats = parseNumstat("3\t1\ta.txt\u0000-\t-\timg.png\u0000" + "2\t0\tdir/we\tird.txt\u0000");
+  assert.deepEqual(stats.get("a.txt"), { add: 3, del: 1, binary: false });
+  assert.deepEqual(stats.get("img.png"), { add: 0, del: 0, binary: true });
+  assert.deepEqual(stats.get("dir/we\tird.txt"), { add: 2, del: 0, binary: false });
+  assert.equal(parseNumstat("").size, 0);
+});
+
+test("stage/unstage args: literal pathspecs, no HEAD keeps AM bytes", () => {
+  assert.deepEqual(stageArgs("*.js"), ["--literal-pathspecs", "add", "--", "*.js"]);
+  assert.deepEqual(unstageArgs("-x", true), ["--literal-pathspecs", "restore", "--staged", "--", "-x"]);
+  assert.deepEqual(unstageArgs("a", false), ["--literal-pathspecs", "rm", "--cached", "--quiet", "-f", "--", "a"]);
+  assert.deepEqual(unstageAllArgs(true), ["restore", "--staged", "--", "."]);
+  assert.deepEqual(unstageAllArgs(false), ["rm", "-r", "--cached", "--quiet", "-f", "--", "."]);
+});
+
+test("parseGitlinks and isGitlinkPath: read mode 160000 and never match siblings", () => {
+  const links = parseGitlinks("100644 abc 0\tfile.txt\u0000160000 def 0\tvendor/sub\u0000");
+  assert.deepEqual([...links], ["vendor/sub"]);
+  assert.equal(isGitlinkPath("vendor/sub", links), true);
+  assert.equal(isGitlinkPath("vendor/sub/file.txt", links), true);
+  assert.equal(isGitlinkPath("vendor/submarine", links), false);
+  assert.equal(isGitlinkPath("vendor", links), false);
+});
+
+test("stageAllPlan: complete status, worktree deletions use rm --cached, chunked", () => {
+  const entries = [
+    { path: "a.txt", xy: "??" },
+    { path: "a.txt", xy: "??" },
+    { path: "deleted.txt", xy: " D" },
+    { path: ".worktrees/wt/", xy: "??" },
+    { path: ".worktrees/wt/file.txt", xy: "??" },
+    { path: "vendor/sub", xy: " M" },
+    { path: "untracked-repo/", xy: "??" },
+    { path: "dir/new.txt", xy: "??" },
+    { path: "already-gone.txt", xy: "D " },
+  ];
+  const plan = stageAllPlan(entries, {
+    linkedWorktreePrefixes: [".worktrees/wt"],
+    gitlinks: new Set(["vendor/sub"]),
+  });
+  assert.deepEqual(plan.add, ["a.txt", "dir/new.txt"]);
+  assert.deepEqual(plan.remove, ["deleted.txt"]);
+  assert.equal(plan.paths.includes("already-gone.txt"), false);
+  assert.equal(plan.paths.includes(".worktrees/wt/"), false);
+  assert.equal(plan.paths.includes("vendor/sub"), false);
+  assert.deepEqual(plan.steps[0], [
+    "--literal-pathspecs",
+    "rm",
+    "--cached",
+    "--quiet",
+    "--",
+    "deleted.txt",
+  ]);
+  assert.deepEqual(plan.steps[1], [
+    "--literal-pathspecs",
+    "add",
+    "--",
+    "a.txt",
+    "dir/new.txt",
+  ]);
+
+  const many = Array.from({ length: 205 }, (_, index) => ({ path: `f${index}.txt`, xy: "??" }));
+  const names = many.map((entry) => entry.path).sort();
+  const chunked = stageAllPlan(many, { chunkSize: 100 });
+  assert.equal(chunked.steps.length, 3);
+  assert.equal(chunked.steps[0][0], "--literal-pathspecs");
+  assert.equal(chunked.steps[0][1], "add");
+  assert.equal(chunked.steps[0].at(-1), names[99]);
+  assert.equal(chunked.steps[2].length, 8); // literal flag, add, --, five paths
+  assert.deepEqual(chunked.steps.flatMap((step) => step.slice(3)), names);
+  assert.deepEqual(stageAllPlan([]).steps, []);
+});
+
+test("discardFileArgs: cleans untracked, deletes new files, restores real HEAD", () => {
+  assert.deepEqual(discardFileArgs("u", workingTreeState("??")), {
+    args: ["--literal-pathspecs", "clean", "-f", "--", "u"],
+    deletes: true,
+  });
+  assert.deepEqual(discardFileArgs("n", workingTreeState("AM")), {
+    args: ["--literal-pathspecs", "rm", "-f", "--quiet", "--", "n"],
+    deletes: true,
+  });
+  assert.deepEqual(discardFileArgs("t", workingTreeState("MM")), {
+    args: ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", "t"],
+    deletes: false,
+  });
+  // AA/AU look "added" in porcelain but HEAD holds our version: an explicit
+  // HEAD check must restore it instead of deleting the file.
+  for (const xy of ["AA", "AU"]) {
+    assert.deepEqual(discardFileArgs("both.txt", workingTreeState(xy), { inHead: true }), {
+      args: ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", "both.txt"],
+      deletes: false,
+    });
+  }
+  // The same codes with no HEAD copy delete instead, proving inHead wins.
+  assert.deepEqual(discardFileArgs("both.txt", workingTreeState("AA"), { inHead: false }), {
+    args: ["--literal-pathspecs", "rm", "-f", "--quiet", "--", "both.txt"],
+    deletes: true,
+  });
+});
+
+test("discardAllPlan: collisions block before mutation and explicit delete needs the toggle", () => {
+  const entries = parseStatusEntries(
+    "D  gone.txt\u0000?? gone.txt\u0000?? extra.txt\u0000 A intent.txt\u0000!! ignored.txt\u0000"
+  );
+  const base = {
+    hasHead: true,
+    headPaths: new Set(["gone.txt"]),
+  };
+  const off = discardAllPlan(entries, { ...base, deleteUntracked: false });
+  assert.match(off.blocked, /Untracked files occupy paths/);
+  assert.deepEqual(off.steps, []);
+  assert.deepEqual(off.untracked.sort(), ["extra.txt", "gone.txt"]);
+  assert.deepEqual(off.intent, ["intent.txt"]);
+  assert.deepEqual(off.keep, []);
+
+  const on = discardAllPlan(entries, { ...base, deleteUntracked: true });
+  assert.equal(on.blocked, null);
+  assert.deepEqual(on.delete, ["extra.txt", "gone.txt"]);
+  assert.equal(on.steps.length, 3);
+  assert.deepEqual(on.steps[0], [
+    "--literal-pathspecs",
+    "clean",
+    "-f",
+    "-d",
+    "--",
+    "extra.txt",
+    "gone.txt",
+  ]);
+  assert.deepEqual(on.steps[1], [
+    "--literal-pathspecs",
+    "rm",
+    "--cached",
+    "--quiet",
+    "-f",
+    "--",
+    "intent.txt",
+  ]);
+  assert.deepEqual(on.steps[2], [
+    "--literal-pathspecs",
+    "restore",
+    "--source=HEAD",
+    "--staged",
+    "--worktree",
+    "--",
+    "gone.txt",
+  ]);
+  // Ignored files are not part of the delete set; intent-to-add is removed
+  // from the index separately, not deleted.
+  assert.equal(on.delete.includes("ignored.txt"), false);
+  assert.equal(on.delete.includes("intent.txt"), false);
+  assert.equal(on.intent.includes("intent.txt"), true);
+
+  const intentOnly = discardAllPlan(parseStatusEntries(" A intent.txt\u0000"), {
+    hasHead: true,
+    headPaths: new Set(),
+    deleteUntracked: false,
+  });
+  assert.equal(intentOnly.blocked, null);
+  assert.deepEqual(intentOnly.intent, ["intent.txt"]);
+  assert.deepEqual(intentOnly.keep, []);
+  assert.deepEqual(intentOnly.steps, [
+    ["--literal-pathspecs", "rm", "--cached", "--quiet", "-f", "--", "intent.txt"],
+  ]);
+
+  // DA is an intent overlay over a deletion. Its path exists in HEAD, so a
+  // restore would overwrite the person's bytes: the plan blocks entirely.
+  const da = discardAllPlan(parseStatusEntries("DA original\u0000"), {
+    hasHead: true,
+    headPaths: new Set(["original"]),
+    deleteUntracked: true,
+  });
+  assert.match(da.blocked, /intent-to-add/);
+  assert.deepEqual(da.steps, []);
+  assert.deepEqual(da.intent, ["original"]);
+  assert.equal(da.intentCollisions.length, 1);
+  assert.notEqual(off.signature, on.signature);
+
+  // Before the first commit nothing can be restored: AM is unstaged with
+  // `rm --cached -f` so its current bytes stay on disk, and untracked is kept.
+  const unborn = discardAllPlan(parseStatusEntries("AM new.txt\u0000?? loose.txt\u0000"), {
+    hasHead: false,
+    headPaths: new Set(),
+    deleteUntracked: false,
+  });
+  assert.deepEqual(unborn.restore, []);
+  assert.deepEqual(unborn.unstage, ["new.txt"]);
+  assert.deepEqual(unborn.steps, [
+    ["--literal-pathspecs", "rm", "--cached", "--quiet", "-f", "--", "new.txt"],
+  ]);
+
+  // A new untracked path changes the signature, so a revalidated submit can
+  // refuse instead of deleting something the person never confirmed.
+  const appeared = discardAllPlan([...entries, ...parseStatusEntries("?? new.txt\u0000")], {
+    ...base,
+    deleteUntracked: true,
+  });
+  assert.notEqual(appeared.signature, on.signature);
+  assert.equal(appeared.delete.includes("new.txt"), true);
+});
+
+test("discardAllPlan: ignored and nested repositories are never deleted", () => {
+  const entries = parseStatusEntries(
+    "D  gone.txt\u0000!! gone.txt/keep.log\u0000?? .worktrees/wt/\u0000 M vendor/sub\u0000?? normal.txt\u0000"
+  );
+  const plan = discardAllPlan(entries, {
+    hasHead: true,
+    headPaths: new Set(["gone.txt", "vendor/sub"]),
+    linkedWorktreePrefixes: [".worktrees/wt"],
+    gitlinks: new Set(["vendor/sub"]),
+    deleteUntracked: true,
+  });
+  assert.match(plan.blocked, /ignored file/i);
+  assert.deepEqual(plan.steps, []);
+  assert.deepEqual(plan.ignored, ["gone.txt/keep.log"]);
+  assert.deepEqual(plan.excluded.sort(), [".worktrees/wt/", "vendor/sub"]);
+  assert.deepEqual(plan.untracked, ["normal.txt"]);
+});
+
+test("worktreeDiffArgs: staged is HEAD→index, unstaged is index→worktree", () => {
+  assert.deepEqual(worktreeDiffArgs("a.txt", { side: "staged", hasHead: true }), [
+    "--literal-pathspecs",
+    "diff",
+    "--cached",
+    "HEAD",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--",
+    "a.txt",
+  ]);
+  assert.deepEqual(worktreeDiffArgs("a.txt", { side: "staged", hasHead: false }), [
+    "--literal-pathspecs",
+    "diff",
+    "--cached",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--",
+    "a.txt",
+  ]);
+  assert.deepEqual(worktreeDiffArgs("a.txt", { side: "unstaged", hasHead: true }), [
+    "--literal-pathspecs",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--",
+    "a.txt",
+  ]);
+});
+
+test("discardDialogMatches: a Discard All modal is bound to root and machine", () => {
+  const dialog = { root: "/repo", on: "machine-a" };
+  assert.equal(discardDialogMatches(dialog, "/repo", "machine-a"), true);
+  assert.equal(discardDialogMatches(dialog, "/other", "machine-a"), false);
+  assert.equal(discardDialogMatches(dialog, "/repo", "machine-b"), false);
+  assert.equal(discardDialogMatches(dialog, "/repo", null), false);
+  assert.equal(discardDialogMatches(null, "/repo", "machine-a"), false);
+});
+
+test("Amend state: loading blocks submit and stale targets are rejected", () => {
+  const loading = commitBoxState({ amend: true, amendLoading: true, amendTarget: null });
+  assert.equal(loading.blocker, "Loading HEAD commit message…");
+  assert.equal(loading.enabled, false);
+  assert.equal(loading.label, "Loading…");
+
+  const target = amendTarget("/repo", "machine-a", "abc123");
+  const context = { root: "/repo", on: "machine-a", hash: "abc123" };
+  assert.equal(amendTargetMatches(target, context), true);
+  assert.equal(amendTargetMatches(target, { ...context, root: "/other" }), false);
+  assert.equal(amendTargetMatches(target, { ...context, on: "machine-b" }), false);
+  assert.equal(amendTargetMatches(target, { ...context, hash: "def456" }), false);
+  assert.equal(amendTargetMatches(target, null), false);
+
+  const ready = commitBoxState({
+    amend: true,
+    amendLoading: false,
+    amendTarget: target,
+    context,
+    hasHead: true,
+    message: "amend me",
+  });
+  assert.equal(ready.blocker, null);
+  assert.equal(ready.enabled, true);
+  assert.equal(ready.label, "Amend");
+
+  const stale = commitBoxState({
+    amend: true,
+    amendTarget: target,
+    context: { ...context, hash: "def456" },
+    hasHead: true,
+    message: "amend me",
+  });
+  assert.match(stale.blocker, /HEAD or repository changed/);
+  assert.equal(stale.enabled, false);
+});
+
+test("commitArgs: one -m argument keeps the message verbatim", () => {
+  assert.deepEqual(commitArgs("feat: x\n\nbody", false), ["commit", "-m", "feat: x\n\nbody"]);
+  assert.deepEqual(commitArgs("-starts with dash", true), ["commit", "--amend", "-m", "-starts with dash"]);
+});
 
 test("isLayoutNodeVisible: checks panel hidden state and stack active selections", () => {
   const layout = {
@@ -1388,6 +1777,51 @@ test("diffTabTarget: identifies a diff by full path, never by basename alone", (
   });
 });
 
+test("diff identity: machine, path and side select distinct tabs", () => {
+  const base = { kind: "worktree", on: "machine-a" };
+  const unstaged = diffTabTarget("/repo", "a.txt", { ...base, side: "unstaged" });
+  const staged = diffTabTarget("/repo", "a.txt", { ...base, side: "staged" });
+  assert.notEqual(staged.diffKey, unstaged.diffKey);
+  assert.equal(unstaged.tabName, "Diff · a.txt");
+  assert.equal(staged.tabName, "Diff · a.txt (staged)");
+  assert.equal(staged.entry.side, "staged");
+  assert.equal(staged.entry.on, "machine-a");
+
+  const otherMachine = diffTabTarget("/repo", "a.txt", { ...base, side: "staged", on: "machine-b" });
+  assert.notEqual(otherMachine.diffKey, staged.diffKey);
+
+  // A recorded staged tab is reused only by the exact staged identity.
+  const reuse = diffTabTarget("/repo", "a.txt", {
+    ...base,
+    side: "staged",
+    activeTabs: [{ id: "tab-staged", name: "Diff · a.txt (staged)" }],
+    openTabs: {
+      [staged.diffKey]: {
+        ...staged.entry,
+        tabId: "tab-staged",
+        tabName: "Diff · a.txt (staged)",
+      },
+    },
+    gitGraphTabIds: new Set(["tab-staged"]),
+  });
+  assert.equal(reuse.existingTabId, "tab-staged");
+
+  const otherSide = diffTabTarget("/repo", "a.txt", {
+    ...base,
+    side: "unstaged",
+    activeTabs: [{ id: "tab-staged", name: "Diff · a.txt (staged)" }],
+    openTabs: {
+      [staged.diffKey]: {
+        ...staged.entry,
+        tabId: "tab-staged",
+        tabName: "Diff · a.txt (staged)",
+      },
+    },
+    gitGraphTabIds: new Set(["tab-staged"]),
+  });
+  assert.equal(otherSide.existingTabId, null);
+});
+
 test("resolveRepoPath: joins repository-relative files without doubling separators", () => {
   assert.equal(resolveRepoPath("/repo", "src/app.js"), "/repo/src/app.js");
   assert.equal(resolveRepoPath("/repo/", "/src/app.js"), "/repo/src/app.js");
@@ -1829,7 +2263,7 @@ test("isBinaryDiff: identifies true binary diffs without false-positives on sour
     true
   );
   assert.equal(
-    isBinaryDiff("some text with null \0 byte"),
+    isBinaryDiff("some text with null \u0000 byte"),
     true
   );
 
@@ -1841,7 +2275,7 @@ test("isBinaryDiff: identifies true binary diffs without false-positives on sour
     "--- a/mods/git-graph/main.js",
     "+++ b/mods/git-graph/main.js",
     "@@ -664,6 +664,9 @@ export default class GitGraph extends View {",
-    '+      if (r.stdout.includes("Binary files ") || r.stdout.includes("GIT binary patch") || r.stdout.includes("\\0")) {',
+    '+      if (r.stdout.includes("Binary files ") || r.stdout.includes("GIT binary patch") || r.stdout.includes("\\u0000")) {',
     '+        return "Binary file · cannot be diffed";',
     "+      }",
   ].join("\n");
@@ -2277,18 +2711,6 @@ test("hasWorktreeWatchChange: ignores Git metadata churn from the watcher", () =
   // Windows separators normalize the same way.
   assert.equal(hasWorktreeWatchChange("C:\\repo", ["C:\\repo\\.git\\index"]), false);
   assert.equal(hasWorktreeWatchChange("C:\\repo", ["C:\\repo\\src\\main.js"]), true);
-});
-
-test("discardFileArgs: picks clean, rm, or restore from the porcelain status", () => {
-  assert.deepEqual(discardFileArgs("??", "-new.txt"), [["clean", "-f", "-q", "--", "-new.txt"]]);
-  assert.deepEqual(discardFileArgs("A ", "a.js"), [["rm", "-f", "-q", "--", "a.js"]]);
-  assert.deepEqual(discardFileArgs("AM", "a.js"), [["rm", "-f", "-q", "--", "a.js"]]);
-  assert.deepEqual(discardFileArgs(" M", "a.js", { hasHead: false }), [["rm", "-f", "-q", "--", "a.js"]]);
-  for (const xy of [" M", "M ", "MM", " D", "D ", "UU", "AA"].filter((x) => x[0] !== "A")) {
-    assert.deepEqual(discardFileArgs(xy, "a.js"), [
-      ["restore", "--source=HEAD", "--staged", "--worktree", "--", "a.js"],
-    ]);
-  }
 });
 
 test("isWipCommit: flags wip snapshot subjects only", () => {

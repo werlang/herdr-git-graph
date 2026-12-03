@@ -8,6 +8,8 @@ import {
   h_flex,
   InputState,
   Input,
+  TextareaState,
+  Textarea,
   v_virtual_list,
   Scrollbar,
   VirtualListScrollHandle,
@@ -54,7 +56,6 @@ import {
   detailsColumns,
   tagArgs,
   deleteTagArgs,
-  discardFileArgs,
   pushTagArgs,
   deleteRemoteTagArgs,
   lsRemoteTagArgs,
@@ -111,6 +112,22 @@ import {
   contextMenuPosition,
   isPeekingTerminal,
   resolvePeekTransition,
+  workingTreeState,
+  parseStatusEntries,
+  parseNumstat,
+  parseGitlinks,
+  isGitlinkPath,
+  unstageArgs,
+  discardFileArgs,
+  stageAllPlan,
+  unstageAllArgs,
+  discardAllPlan,
+  discardDialogMatches,
+  worktreeDiffArgs,
+  amendTarget,
+  amendTargetMatches,
+  commitBoxState,
+  commitArgs,
   hasWorktreeWatchChange,
 } from "./git-logic.js";
 
@@ -239,6 +256,12 @@ function statusLabel(status) {
   return { M: "Modified", A: "Added", D: "Deleted", U: "Conflict", R: "Renamed" }[status] || "Changed";
 }
 
+// The repository each space last resolved. A diff tab (any mod pane) has no
+// cwd, so while one is focused the graph keeps the repository it found in
+// that same space instead of falling back to the space's own folder. Keying
+// by space keeps one space's target from leaking into another.
+const rootBySpace = new Map();
+
 /**
  * Chooses the directory and machine for Git commands using the active Herdr context.
  * @param {string | null} manualRoot Repository selected explicitly in the graph.
@@ -267,10 +290,15 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
         : null
       : space?.machine ?? null;
 
+  const found = (cwd) => {
+    if (space?.id) rootBySpace.set(space.id, cwd);
+    return { cwd, on };
+  };
+
   // A pinned space is anchored to its project. Terminals inside it may cd
   // anywhere; they must not move the graph off the pin.
   const pinnedLoc = (shared("spaces.pinned_locations") ?? {})[space?.id];
-  if (pinnedLoc) return { cwd: pinnedLoc, on };
+  if (pinnedLoc) return found(pinnedLoc);
 
   const allPanes = panes();
 
@@ -278,19 +306,25 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
   //    already inside the repo on screen.
   const normAlias = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/Documents\/Workspaces(?=\/|$)/, "/workspaces");
   const focusedPane = mine && f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+  // A focused mod pane (a diff tab, for example) has no folder of its own.
+  // Keep the repository this space resolved last, never another space's. The
+  // file editor is the exception: its active file still selects the repo.
+  if (focusedPane?.mod && focusedPane.mod !== FILE_EDITOR_MOD && space?.id && rootBySpace.has(space.id)) {
+    return { cwd: rootBySpace.get(space.id), on };
+  }
   const focusedCwd = focusedPane?.cwd || (mine && f?.terminal ? f?.cwd : null);
   if (focusedCwd) {
     if (currentRoot) {
       if (focusedCwd === currentRoot || focusedCwd.startsWith(currentRoot + "/")) {
-        return { cwd: currentRoot, on };
+        return found(currentRoot);
       }
       const normRoot = normAlias(currentRoot);
       const normCwd = normAlias(focusedCwd);
       if (normRoot && (normCwd === normRoot || normCwd.startsWith(normRoot + "/"))) {
-        return { cwd: currentRoot, on };
+        return found(currentRoot);
       }
     }
-    return { cwd: focusedCwd, on };
+    return found(focusedCwd);
   }
 
   // 2. Editor panes have no cwd. Use the active tab's registered file so Git
@@ -303,7 +337,7 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
       const filePath = resolveRepoPath(entry.root, entry.file);
       if (entry.file && filePath.startsWith("/")) {
         const fileFolder = filePath.slice(0, Math.max(1, filePath.lastIndexOf("/")));
-        return { cwd: computeEffectiveRoot(currentRoot, fileFolder), on };
+        return found(computeEffectiveRoot(currentRoot, fileFolder));
       }
     }
   }
@@ -313,27 +347,27 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
   if (activeTabPane?.cwd) {
     if (currentRoot) {
       if (activeTabPane.cwd === currentRoot || activeTabPane.cwd.startsWith(currentRoot + "/")) {
-        return { cwd: currentRoot, on };
+        return found(currentRoot);
       }
       const normRoot = normAlias(currentRoot);
       const normCwd = normAlias(activeTabPane.cwd);
       if (normRoot && (normCwd === normRoot || normCwd.startsWith(normRoot + "/"))) {
-        return { cwd: currentRoot, on };
+        return found(currentRoot);
       }
     }
-    return { cwd: activeTabPane.cwd, on };
+    return found(activeTabPane.cwd);
   }
 
   // 4. The space itself.
-  if (space?.folder) return { cwd: space.folder, on };
+  if (space?.folder) return found(space.folder);
 
   // 5. Any terminal in the space.
   const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
   const activeSpacePane = allPanes.find((p) => tabIds.has(p.tab) && p.cwd && !p.mod);
-  if (activeSpacePane?.cwd) return { cwd: activeSpacePane.cwd, on };
+  if (activeSpacePane?.cwd) return found(activeSpacePane.cwd);
 
   // 6. Last resort: a root already resolved for this view.
-  if (currentRoot) return { cwd: currentRoot, on };
+  if (currentRoot) return found(currentRoot);
 
   return { cwd: null, on };
 }
@@ -379,6 +413,7 @@ export default class GitGraph extends View {
     this.diffFile = this.diffMode ? p.diffFile : null;
     this.diffKind = p.diffKind === "commit" ? "commit" : "worktree";
     this.diffHash = typeof p.diffHash === "string" ? p.diffHash : null;
+    this.diffSide = this.diffKind === "worktree" && p.diffSide === "staged" ? "staged" : this.diffKind === "worktree" ? "unstaged" : null;
     this.diffOn = typeof p.on === "string" ? p.on : null;
     this.diffText = null;
     this.diffError = null;
@@ -398,7 +433,13 @@ export default class GitGraph extends View {
 
     this.commits = [];
     this.filteredCommits = [];
+    // Every stageable status entry; `workingTreeFiles` is the visible 1000-row
+    // slice. Batch Stage/Discard always use the complete list.
+    this.workingTreeEntries = [];
     this.workingTreeFiles = [];
+    this.worktreePrefixes = [];
+    this.gitlinks = new Set();
+    this.stageAllPreparing = false;
     this.branchFilter = "all"; // 'all' | 'current' | explicit branch name
     this.currentBranch = "";
     this.availableBranches = [];
@@ -418,6 +459,7 @@ export default class GitGraph extends View {
     // Every checkout of this repo from `git worktree list` (see parseWorktreeList).
     this.checkouts = [];
     this.collapsedFolders = new Set();
+    this.collapsedGroups = new Set(); // "staged" / "changes" in the working-tree list
     this.diffRows = [];
     this.diffLeft = [];
     this.diffRight = [];
@@ -534,6 +576,33 @@ export default class GitGraph extends View {
     }
 
     this.searchInput = InputState.new({ placeholder: "Filter commits, authors, hashes, refs…" });
+    // Commit box shown with the working tree. Enter makes a new line; only the
+    // button commits.
+    this.commitInput = TextareaState.new({ placeholder: "Commit message", rows: 3 });
+    this.commitMessage = "";
+    this.commitTyping = false;
+    this.commitAmend = false;
+    this.commitDraft = ""; // the message typed before Amend replaced it
+    this.commitError = null;
+    this.commitAmendLoading = false;
+    this.commitAmendTarget = null; // { root, on, hash } the loaded message belongs to
+    this.commitAmendPending = null; // { root, on, hash } while the message loads
+    this.commitAmendToken = 0;
+    this.commitRequestToken = 0;
+    this.headHash = null;
+    this.commitInput.on("change", (_e, cx) => {
+      this.commitMessage = this.commitInput.value();
+      this.commitError = null;
+      cx.notify();
+    });
+    this.commitInput.on("focus", (_e, cx) => {
+      this.commitTyping = true;
+      cx.notify();
+    });
+    this.commitInput.on("blur", (_e, cx) => {
+      this.commitTyping = false;
+      cx.notify();
+    });
     // OpenCode Mini does not report agent status; follow its session instead.
     // A worker may already be running, so settle it once right away.
     if (this.hasTreeAgent()) {
@@ -740,32 +809,27 @@ export default class GitGraph extends View {
       return text.length > 500000 ? text.slice(0, 500000) + "\n… (diff truncated)" : text;
     }
 
-    // Working tree: an untracked file has no git diff at all, so synthesize
-    // an all-added diff from its contents instead.
-    const tracked = await exec("git", [...READ, "ls-files", "--error-unmatch", "--", path], { cwd: root, on });
-    if (tracked.code !== 0) {
-      const fullPath = path.startsWith("/") ? path : `${root}/${path}`;
-      const text = await readTextFile(fullPath, { on }).catch(() => null);
-      if (text === null) return "Cannot preview this file (binary, too large, or unreadable)";
-      if (text.includes("\0")) return "Binary file · cannot be diffed";
-      const lines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500);
-      const header = `--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n`;
-      return header + lines.map((l) => `+${l}`).join("\n");
+    // Staged Changes reads HEAD→index; Changes reads index→worktree. An
+    // untracked file only exists in the working tree, so its unstaged diff is
+    // synthesized from the contents instead.
+    const side = this.diffSide === "staged" ? "staged" : "unstaged";
+    if (side === "unstaged") {
+      const tracked = await exec("git", [...READ, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", path], { cwd: root, on });
+      if (tracked.code !== 0) {
+        const fullPath = path.startsWith("/") ? path : `${root}/${path}`;
+        const text = await readTextFile(fullPath, { on }).catch(() => null);
+        if (text === null) return "Cannot preview this file (binary, too large, or unreadable)";
+        if (text.includes("\0")) return "Binary file · cannot be diffed";
+        const lines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500);
+        const header = `--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n`;
+        return header + lines.map((l) => `+${l}`).join("\n");
+      }
     }
 
     const head = await exec("git", [...READ, "rev-parse", "--verify", "HEAD"], { cwd: root, on });
     const r = await exec(
       "git",
-      [
-        ...READ,
-        "diff",
-        ...(head.code === 0 ? ["HEAD"] : ["--cached"]),
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--",
-        path,
-      ],
+      [...READ, ...worktreeDiffArgs(path, { side, hasHead: head.code === 0 })],
       { cwd: root, on }
     );
     if (r.code !== 0) throw new Error(r.stderr.trim() || "git diff failed");
@@ -790,12 +854,14 @@ export default class GitGraph extends View {
     this.diffLoading = true;
     cx.notify();
 
+    // A diff tab is pinned to the folder it was opened with. Never resolve it
+    // from the active editor or space: that would retarget the tab when the
+    // person switches tabs or spaces.
     const cwd =
       this.root ||
       (this.diffFile && this.diffFile.startsWith("/")
         ? this.diffFile.slice(0, this.diffFile.lastIndexOf("/")) || "/"
-        : null) ||
-      this.getLocation()?.cwd;
+        : null);
 
     cx.spawn(async (cx) => {
       try {
@@ -1326,7 +1392,12 @@ export default class GitGraph extends View {
     }
     const base = path.split("/").pop() || "Diff";
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-    const kind = this.diffKind === "commit" ? `commit ${(this.diffHash || "").slice(0, 7)}` : "working tree";
+    const kind =
+      this.diffKind === "commit"
+        ? `commit ${(this.diffHash || "").slice(0, 7)}`
+        : this.diffSide === "staged"
+          ? "staged · HEAD → index"
+          : "changes · index → worktree";
     const hasRows = this.diffRows.length > 0;
 
     return v_flex()
@@ -1479,18 +1550,24 @@ export default class GitGraph extends View {
    * Opens a file's diff in its own Herdr tab, so the editor gets the whole
    * pane instead of the small slice at the bottom of the graph.
    */
-  openDiffTab(path, cx) {
+  openDiffTab(path, cx, options = {}) {
     const c = this.selectedCommit;
     if (!c || !this.root) return;
     const normPath = this.root && path.startsWith(this.root + "/") ? path.slice(this.root.length + 1) : path;
-    const fileObj = (c.isWorkingTree ? this.workingTreeFiles : this.commitFiles)?.find(
+    const fileObj = (c.isWorkingTree ? this.workingTreeEntries ?? this.workingTreeFiles : this.commitFiles)?.find(
       (f) => f.path === normPath || f.path === path
     );
-    if (!isDiffable(normPath, fileObj)) {
+    const nestedRepo =
+      fileObj?.nestedRepo === true ||
+      normPath.endsWith("/") ||
+      isGitlinkPath(normPath, this.gitlinks ?? []);
+    if (nestedRepo || !isDiffable(normPath, fileObj)) {
       this.selectedFile = normPath;
       notify({
         title: "Cannot show diff",
-        body: `${normPath.split("/").pop() || normPath} is a binary file and cannot be diffed.`,
+        body: nestedRepo
+          ? `${normPath.replace(/\/+$/, "")} is a separate repository and cannot be diffed from this checkout.`
+          : `${normPath.split("/").pop() || normPath} is a binary file and cannot be diffed.`,
         level: "warning",
       });
       cx.notify();
@@ -1498,6 +1575,8 @@ export default class GitGraph extends View {
     }
     const kind = c.isWorkingTree ? "worktree" : "commit";
     const hash = kind === "commit" ? c.hash : null;
+    const side = kind === "worktree" ? (options.side === "staged" ? "staged" : "unstaged") : null;
+    const on = this.on ?? null;
 
     this.selectedFile = normPath;
     const activeTabs = spaces().find((s) => s.active)?.tabs ?? [];
@@ -1511,6 +1590,8 @@ export default class GitGraph extends View {
     const target = diffTabTarget(this.root, normPath, {
       kind,
       hash,
+      side,
+      on,
       activeTabs,
       openTabs,
       gitGraphTabIds,
@@ -1527,7 +1608,8 @@ export default class GitGraph extends View {
     /** @type {Record<string, any>} */
     const tabProps = { folder: this.root, diffFile: normPath, diffKind: kind };
     if (hash) tabProps.diffHash = hash;
-    if (this.on) tabProps.on = this.on;
+    if (side) tabProps.diffSide = side;
+    if (on) tabProps.on = on;
     run("tab.new", { name: target.tabName, mod: "git-graph", props: tabProps });
     cx.notify();
   }
@@ -1829,7 +1911,11 @@ export default class GitGraph extends View {
           this.context = this.getKey();
           this.commits = [];
           this.filteredCommits = [];
+          this.workingTreeEntries = [];
           this.workingTreeFiles = [];
+          this.worktreePrefixes = [];
+          this.gitlinks = new Set();
+          this.headHash = null;
           this.selectedCommit = null;
           this.commitDetails = null;
           this.commitFiles = [];
@@ -1856,7 +1942,11 @@ export default class GitGraph extends View {
           this.root = root;
           this.commits = [];
           this.filteredCommits = [];
+          this.workingTreeEntries = [];
           this.workingTreeFiles = [];
+          this.worktreePrefixes = [];
+          this.gitlinks = new Set();
+          this.headHash = null;
           this.selectedCommit = null;
           this.commitDetails = null;
           this.commitFiles = [];
@@ -1879,6 +1969,7 @@ export default class GitGraph extends View {
           this.remoteTagsToken = null;
           this.commitDetailsCache.clear();
           this.checkouts = [];
+          this.resetCommitBox();
           cx.notify();
         }
         const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
@@ -1894,6 +1985,7 @@ export default class GitGraph extends View {
           statusRes,
           logRes,
           checkoutsRes,
+          gitlinksRes,
         ] = await Promise.all([
           detectInProgress(root, on),
           git(["branch", "--show-current"]),
@@ -1904,6 +1996,7 @@ export default class GitGraph extends View {
           git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
           git(logArgs(this.branchFilter, this.commitLimit)),
           git(["worktree", "list", "--porcelain"]),
+          git(["ls-files", "--stage", "-z"]),
         ]);
         if (this.getKey() !== context) return;
 
@@ -1917,22 +2010,29 @@ export default class GitGraph extends View {
         let ahead = 0;
         let behind = 0;
         let diffResults = [];
+        // Per-side counts for the Staged Changes / Changes groups.
+        let stagedRes = null;
+        let unstagedRes = null;
 
         if (hasHead) {
           const secondary = [
             git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
             git(["diff", "HEAD", "--numstat", "-z", "--no-renames"]),
+            git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+            git(["diff", "--numstat", "-z", "--no-renames"]),
           ];
           if (!currentBranch) {
             secondary.push(git(["rev-parse", "--short", "HEAD"]));
           }
-          const [upstreamRes, headDiffRes, shortHeadRes] = await Promise.all(secondary);
+          const [upstreamRes, headDiffRes, cachedRes, worktreeRes, shortHeadRes] = await Promise.all(secondary);
           if (this.getKey() !== context) return;
 
           if (!currentBranch) {
             currentBranch = shortHeadRes?.code === 0 ? shortHeadRes.stdout.trim() : "HEAD";
           }
           diffResults = [headDiffRes];
+          stagedRes = cachedRes;
+          unstagedRes = worktreeRes;
 
           if (upstreamRes.code === 0 && upstreamRes.stdout.trim()) {
             upstream = upstreamRes.stdout.trim();
@@ -1950,6 +2050,7 @@ export default class GitGraph extends View {
             git(["diff", "--numstat", "-z", "--no-renames"]),
           ]);
           if (this.getKey() !== context) return;
+          [stagedRes, unstagedRes] = diffResults;
         }
 
         // Available local and remote branches
@@ -1998,7 +2099,8 @@ export default class GitGraph extends View {
         // Keep them out of the working tree so the AI worker cannot commit them.
         const checkouts = checkoutsRes.code === 0 ? parseWorktreeList(checkoutsRes.stdout) : [];
         const worktreePrefixes = linkedWorktreePrefixes(root, checkouts);
-        const wtFiles = [];
+        const gitlinks = parseGitlinks(gitlinksRes.code === 0 ? gitlinksRes.stdout : "");
+        const workingTreeEntries = [];
         let stagedCount = 0;
         if (statusRes.code === 0 && statusRes.stdout) {
           const stats = {};
@@ -2021,19 +2123,40 @@ export default class GitGraph extends View {
             }
           }
 
-          const statusEntries = statusRes.stdout.split("\0").filter(Boolean);
-          for (const entry of statusEntries.slice(0, 1000)) {
-            const xy = entry.slice(0, 2);
-            const filePath = entry.slice(3);
+          const stagedStats = parseNumstat(stagedRes?.code === 0 ? stagedRes.stdout : "");
+          const unstagedStats = parseNumstat(unstagedRes?.code === 0 ? unstagedRes.stdout : "");
+          // The complete status keeps Stage All and Discard All correct past
+          // the 1000-row visual slice.
+          for (const entry of parseStatusEntries(statusRes.stdout)) {
+            const { xy, path: filePath } = entry;
             if (isLinkedWorktreePath(filePath, worktreePrefixes)) continue;
-            const fresh = xy === "??";
-            const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+            const fresh = entry.state.fresh;
+            const conflict = entry.state.conflict;
             if (!conflict && xy[0] !== " " && xy[0] !== "?") stagedCount++;
             const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
             const stat = stats[filePath] ?? { add: 0, del: 0, binary: false };
-            wtFiles.push({ path: filePath, status: s, xy, fresh, ...stat });
+            const staged = stagedStats.get(filePath);
+            const unstaged = unstagedStats.get(filePath);
+            workingTreeEntries.push({
+              path: filePath,
+              status: s,
+              xy,
+              fresh,
+              nestedRepo: isGitlinkPath(filePath, gitlinks) || filePath.endsWith("/"),
+              ...stat,
+              state: entry.state,
+              stagedAdd: staged?.add ?? 0,
+              stagedDel: staged?.del ?? 0,
+              unstagedAdd: unstaged?.add ?? 0,
+              unstagedDel: unstaged?.del ?? 0,
+            });
           }
+        }
 
+        // Only the visible slice is capped at 1000 rows; every other consumer
+        // (Stage All, Discard All, counts) uses the complete list above.
+        const wtFiles = workingTreeEntries.slice(0, 1000);
+        if (statusRes.code === 0 && statusRes.stdout) {
           // Untracked files line count: count lines only for diffable text files.
           const freshPaths = wtFiles.filter((f) => f.fresh && isDiffable(f.path)).map((f) => f.path);
           if (freshPaths.length) {
@@ -2063,7 +2186,7 @@ export default class GitGraph extends View {
 
         // In-progress operation state
         if (op) {
-          const conflictCount = wtFiles.filter((f) => f.status === "U").length;
+          const conflictCount = workingTreeEntries.filter((f) => f.status === "U").length;
           this.inProgressOp = { type: op, conflicts: conflictCount };
         } else {
           this.inProgressOp = null;
@@ -2091,12 +2214,18 @@ export default class GitGraph extends View {
         this.ahead = ahead;
         this.behind = behind;
         this.detached = detached;
+        this.workingTreeEntries = workingTreeEntries;
         this.workingTreeFiles = wtFiles;
+        this.worktreePrefixes = worktreePrefixes;
+        this.gitlinks = gitlinks;
         this.stagedCount = stagedCount;
         this.stashes = stashes;
         this.checkouts = checkouts;
         this.commits = commits;
         this.error = logError;
+        // A new HEAD, checkout or machine invalidates a loaded Amend message.
+        // The typed draft comes back instead of leaking into another commit.
+        this.syncCommitContext(root, on, hasHead ? headRes.stdout.trim() : null);
         this.applyFilter();
         this.maintainSelection(cx);
         this.loadRemoteTagMap(cx, { force: Boolean(options.remoteTags) });
@@ -2642,7 +2771,9 @@ export default class GitGraph extends View {
 
   openCommitContextMenu(commit, e, cx, overrideX, overrideY) {
     const zoom = Number(settings()?.zoom) || 1;
-    const menuWidth = 240;
+    // Wide enough for "Rebase Current Branch on this Commit…"; a narrow panel caps it.
+    const narrow = this.width > 0 && this.width < 400;
+    const menuWidth = narrow ? Math.max(240, Math.min(300, this.width - 20)) : 300;
     const menuHeight = 310;
     const { x, y } = contextMenuPosition({
       origin: this.rootOrigin,
@@ -3029,10 +3160,10 @@ export default class GitGraph extends View {
     cx.notify();
   }
 
-  /** Right-click menu for the Working Tree row: stash and restore changes. */
+  /** Right-click menu for the Working Tree row: stage, discard, stash and restore changes. */
   openWorkingTreeContextMenu(e, cx, overrideX, overrideY) {
     const menuWidth = 260;
-    const menuHeight = 190;
+    const menuHeight = 240;
     const zoom = Number(settings()?.zoom) || 1;
     const { x, y } = contextMenuPosition({
       origin: this.rootOrigin,
@@ -3064,8 +3195,12 @@ export default class GitGraph extends View {
     if (!file || file.isDir) return;
     const narrow = this.width > 0 && this.width < 400;
     const menuWidth = narrow ? Math.max(200, Math.min(260, this.width - 20)) : 280;
-    // Working-tree files get a separator plus the Discard Changes item.
-    const menuHeight = this.selectedCommit?.isWorkingTree ? 168 : 135;
+    // Working-tree files add Stage and/or Unstage, the Discard item and a
+    // separator; commit and stash files keep the original three items.
+    const state = this.selectedCommit?.isWorkingTree ? file.file?.state : null;
+    const stageItems = state ? Number(state.staged) + Number(state.unstaged) + 1 : 0;
+    const discardExtra = this.selectedCommit?.isWorkingTree ? 39 : 0;
+    const menuHeight = 135 + (stageItems ? stageItems * 26 + 7 : 0) + discardExtra;
     const zoom = Number(settings()?.zoom) || 1;
     const { x, y } = contextMenuPosition({
       origin: this.rootOrigin,
@@ -3194,14 +3329,36 @@ export default class GitGraph extends View {
       this.modalInput.on("submit", (_e, cx) => this.submitModal(cx));
       this.focusModalInput(cx);
     } else if (type === "discard-file") {
+      const file = target?.file ?? target;
+      if (!file?.path || !file?.state) return;
       this.modalDialog = {
         type,
-        filePath: target?.path || "",
-        xy: target?.xy || "",
-        untracked: target?.xy === "??",
+        file,
+        // REPLACED_BY_PREPARE
+        deletes: file.state.fresh || !file.state.inHead,
+        checking: true,
         error: null,
       };
       this.modalInput = null;
+      this.prepareDiscardFile(cx);
+    } else if (type === "discard-all") {
+      const states = (this.workingTreeEntries ?? this.workingTreeFiles).map((f) => f.state).filter(Boolean);
+      const entries = this.workingTreeEntries ?? this.workingTreeFiles;
+      this.modalDialog = {
+        type,
+        fileCount: entries.length,
+        trackedCount: states.filter((s) => s.inHead).length,
+        newCount: states.filter((s) => !s.inHead).length,
+        addedCount: states.filter((s) => !s.inHead && !s.fresh).length,
+        hasStaged: states.some((s) => s.staged || s.conflict),
+        deleteUntracked: false,
+        checking: true,
+        plan: null,
+        signature: null,
+        error: null,
+      };
+      this.modalInput = null;
+      this.prepareDiscardAll(cx);
     } else if (type === "unstash" || type === "drop-stash") {
       this.modalDialog = {
         type,
@@ -3332,12 +3489,21 @@ export default class GitGraph extends View {
   }
 
   submitModal(cx) {
-    if (!this.modalDialog || this.busy) return;
+    if (!this.modalDialog || this.busy || this.modalDialog.checking) return;
     const dialog = this.modalDialog;
     const { type, commit, ref } = dialog;
     const root = this.root;
     const on = this.on;
     const branchName = this.currentBranch;
+
+    // A Discard All dialog is bound to the checkout/machine it opened on. If a
+    // space or repository switch moved this.root, discard nothing.
+    if (type === "discard-all" && !discardDialogMatches(dialog, root, on)) {
+      dialog.error =
+        "The repository or machine changed while this dialog was open. Review the discard plan again.";
+      cx.notify();
+      return;
+    }
 
     // Choosing a model is a local preference change, not a git mutation.
     if (type === "clean-model") {
@@ -3478,6 +3644,11 @@ export default class GitGraph extends View {
     }
     if (type === "confirm-merge-branch" && !ref?.text) {
       dialog.error = "No branch selected";
+      cx.notify();
+      return;
+    }
+    if (type === "discard-all" && !dialog.trackedCount && !dialog.hasStaged && !dialog.deleteUntracked) {
+      dialog.error = "Only untracked files changed; they are kept unless you delete untracked.";
       cx.notify();
       return;
     }
@@ -3809,29 +3980,6 @@ export default class GitGraph extends View {
             fail((r.stderr || r.stdout).trim().slice(0, 800) || `Failed to restore ${stashRef}`);
             this.refresh(cx);
           }
-        } else if (type === "discard-file") {
-          const filePath = dialog.filePath;
-          if (!filePath) {
-            fail("No file selected");
-            return;
-          }
-          for (const args of discardFileArgs(dialog.xy, filePath, { hasHead: this.hasHead })) {
-            const r = await exec("git", [...NON_INTERACTIVE, ...args], { cwd: root, on });
-            if (r.code !== 0) {
-              fail((r.stderr || r.stdout).trim().slice(0, 800) || `Failed to discard ${filePath}`);
-              this.refresh(cx);
-              return;
-            }
-          }
-          this.closeModal(cx);
-          if (this.selectedFile === filePath) this.selectedFile = null;
-          notify({
-            title: dialog.untracked ? "File deleted" : "Changes discarded",
-            body: filePath,
-            level: "success",
-            timeout: 2000,
-          });
-          this.refresh(cx);
         } else if (type === "drop-stash") {
           const stashRef = dialog.stashRef || "stash@{0}";
           const r = await exec("git", [...NON_INTERACTIVE, "stash", "drop", "--end-of-options", stashRef], {
@@ -3845,6 +3993,111 @@ export default class GitGraph extends View {
           } else {
             fail((r.stderr || r.stdout).trim().slice(0, 800) || `Failed to drop ${stashRef}`);
           }
+        } else if (type === "discard-file") {
+          const file = dialog.file;
+          const context = await this.loadDiscardContext(root, on);
+          const entry =
+            context.entries.find((item) => item.path === file.path && item.xy === file.xy) ||
+            context.entries.find((item) => item.path === file.path);
+          if (!entry) {
+            dialog.error = "This file no longer has pending changes. Refresh and retry.";
+            cx.notify();
+            return;
+          }
+          if (entry.xy !== file.xy) {
+            dialog.error = "This file changed since the dialog opened. Review it and retry.";
+            cx.notify();
+            return;
+          }
+          const inHead = context.headPaths.has(entry.path);
+          const blockers = context.entries.filter(
+            (item) =>
+              item.state.fresh &&
+              (item.path === entry.path ||
+                item.path.startsWith(entry.path + "/") ||
+                entry.path.startsWith(item.path + "/"))
+          );
+          if (inHead && !entry.state.fresh && blockers.length > 0) {
+            dialog.error =
+              "An untracked file occupies this path. Move it away or discard it from its own row first.";
+            cx.notify();
+            return;
+          }
+          const { args, deletes } = discardFileArgs(entry.path, entry.state, { inHead });
+          const r = await exec("git", [...NON_INTERACTIVE, ...args], { cwd: root, on });
+          if (r.code === 0) {
+            this.closeModal(cx);
+            if (this.selectedFile === entry.path) this.selectedFile = null;
+            notify({
+              title: deletes ? "File deleted" : "Changes discarded",
+              body: deletes ? `Deleted ${entry.path}.` : `Restored ${entry.path} to HEAD.`,
+              level: "success",
+            });
+          } else {
+            fail((r.stderr || r.stdout).trim().slice(0, 800) || `Failed to discard ${entry.path}`);
+          }
+          this.refresh(cx);
+        } else if (type === "discard-all") {
+          // Recompute the exact plan against the current index, disk, HEAD,
+          // gitlinks and nested worktrees. If anything changed since the
+          // dialog was confirmed, do not touch either index or disk.
+          const context = await this.loadDiscardContext(root, on);
+          if (!discardDialogMatches(dialog, this.root, this.on)) {
+            dialog.error =
+              "The repository or machine changed while this dialog was open. Review the discard plan again.";
+            cx.notify();
+            return;
+          }
+          const plan = discardAllPlan(context.entries, {
+            hasHead: context.hasHead,
+            headPaths: context.headPaths,
+            linkedWorktreePrefixes: context.prefixes,
+            gitlinks: context.gitlinks,
+            deleteUntracked: dialog.deleteUntracked,
+          });
+          if (plan.signature !== dialog.signature) {
+            dialog.plan = plan;
+            dialog.signature = plan.signature;
+            this.applyDiscardPlanCounts(dialog, plan);
+            dialog.error =
+              "The working tree changed since this dialog opened. Review the counts and confirm again.";
+            cx.notify();
+            return;
+          }
+          if (plan.blocked) {
+            dialog.error = plan.blocked;
+            cx.notify();
+            return;
+          }
+          if (!plan.steps.length) {
+            dialog.error = "Nothing can be discarded without deleting untracked files.";
+            cx.notify();
+            return;
+          }
+          const confirmed = plan;
+          let error = null;
+          for (const args of confirmed.steps) {
+            const r = await exec("git", [...NON_INTERACTIVE, ...args], { cwd: root, on });
+            if (r.code !== 0) {
+              error = (r.stderr || r.stdout).trim().slice(0, 800) || `git ${args.join(" ")} failed`;
+              break;
+            }
+          }
+          if (error) {
+            fail(error);
+          } else {
+            this.closeModal(cx);
+            notify({
+              title: "Changes discarded",
+              body: confirmed.delete.length
+                ? `${confirmed.restore.length + confirmed.unstage.length} tracked change${confirmed.restore.length + confirmed.unstage.length === 1 ? "" : "s"} discarded; ${confirmed.delete.length} confirmed untracked file${confirmed.delete.length === 1 ? "" : "s"} deleted.`
+                : confirmed.unstage.length
+                  ? `Tracked changes discarded; ${confirmed.unstage.length} new file${confirmed.unstage.length === 1 ? " was" : "s were"} unstaged and kept.`
+                  : "All changes discarded.",
+              level: "success",
+            });
+          }
+          this.refresh(cx);
         } else if (type === "reset") {
           const mode = dialog.resetMode || "mixed";
           const r = await exec("git", [...NON_INTERACTIVE, "reset", `--${mode}`, "--end-of-options", commit.hash], { cwd: root, on });
@@ -4336,6 +4589,492 @@ export default class GitGraph extends View {
     });
   }
 
+  /**
+   * Runs git commands one after another in the repository root, stopping at
+   * the first failure, then refreshes the graph and file list. Stage and
+   * unstage only toast on failure: the file moving between groups is the
+   * feedback.
+   *
+   * @param {string[][]} steps
+   * @param {{ failTitle: string, success?: { title: string, body: string } }} messages
+   */
+  runWorkingTreeSteps(steps, { failTitle, success }, cx) {
+    if (!this.root || this.busy || !steps.length) return;
+    const root = this.root;
+    const on = this.on;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let error = null;
+      try {
+        for (const args of steps) {
+          const r = await exec("git", [...NON_INTERACTIVE, ...args], { cwd: root, on });
+          if (r.code !== 0) {
+            error = (r.stderr || r.stdout).trim().slice(0, 800) || `git ${args.join(" ")} failed`;
+            break;
+          }
+        }
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.busy = false;
+        if (error) notify({ title: failTitle, body: error, level: "error" });
+        else if (success) notify({ ...success, level: "success" });
+        this.refresh(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  stageFile(file, cx) {
+    if (!file?.path) return;
+    if (file.nestedRepo || file.path.endsWith("/") || isGitlinkPath(file.path, this.gitlinks ?? [])) {
+      notify({
+        title: "Cannot stage nested repository",
+        body: `${file.path.replace(/\/+$/, "")} is a separate repository. Stage it from its own checkout.`,
+        level: "warning",
+      });
+      return;
+    }
+    // A single-file Stage must also avoid `git add -- ancestor` when the
+    // tracked file was deleted and a directory now occupies its name.
+    const plan = stageAllPlan([{ path: file.path, xy: file.xy, state: file.state }], {
+      gitlinks: this.gitlinks ?? [],
+    });
+    if (!plan.steps.length) return;
+    this.runWorkingTreeSteps(plan.steps, { failTitle: "Stage failed" }, cx);
+  }
+
+  unstageFile(file, cx) {
+    this.runWorkingTreeSteps([unstageArgs(file.path, this.hasHead)], { failTitle: "Unstage failed" }, cx);
+  }
+
+  /**
+   * Reads a fresh status for Stage All. The cached display list can be stale
+   * and, more importantly, must not be trusted to distinguish a tracked
+   * deletion from a directory that replaced it.
+   *
+   * @param {string} root
+   * @param {string | null} on
+   */
+  async loadStageContext(root, on) {
+    const [statusRes, worktreesRes, gitlinksRes] = await Promise.all([
+      exec(
+        "git",
+        [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+        { cwd: root, on }
+      ),
+      exec("git", [...READ, "worktree", "list", "--porcelain"], { cwd: root, on }),
+      exec("git", [...READ, "ls-files", "--stage", "-z"], { cwd: root, on }),
+    ]);
+    return {
+      entries: parseStatusEntries(statusRes.code === 0 ? statusRes.stdout : ""),
+      prefixes: linkedWorktreePrefixes(
+        root,
+        worktreesRes.code === 0 ? parseWorktreeList(worktreesRes.stdout) : []
+      ),
+      gitlinks: parseGitlinks(gitlinksRes.code === 0 ? gitlinksRes.stdout : ""),
+    };
+  }
+
+  stageAll(cx) {
+    if (!this.root || this.busy || this.stageAllPreparing) return;
+    const root = this.root;
+    const on = this.on ?? null;
+    this.stageAllPreparing = true;
+    cx.spawn(async (cx) => {
+      try {
+        const context = await this.loadStageContext(root, on);
+        if (this.root !== root || (this.on ?? null) !== on || this.busy) return;
+        const plan = stageAllPlan(context.entries, {
+          linkedWorktreePrefixes: context.prefixes,
+          gitlinks: context.gitlinks,
+        });
+        if (!plan.steps.length) {
+          notify({ title: "Nothing to stage", body: "No stageable changes found.", level: "info" });
+          return;
+        }
+        // Deletions use `git rm --cached`, additions use `git add --`;
+        // both are explicit path chunks from the fresh status.
+        this.runWorkingTreeSteps(plan.steps, { failTitle: "Stage all failed" }, cx);
+      } catch (err) {
+        notify({
+          title: "Stage all failed",
+          body: err instanceof Error ? err.message : String(err),
+          level: "error",
+        });
+      } finally {
+        this.stageAllPreparing = false;
+        cx.notify();
+      }
+    });
+  }
+
+  unstageAll(cx) {
+    this.runWorkingTreeSteps([unstageAllArgs(this.hasHead)], { failTitle: "Unstage all failed" }, cx);
+  }
+
+  /**
+   * Reads the exact state Discard needs: full porcelain status (ignored files
+   * included), nested worktrees, gitlinks and real HEAD paths.
+   *
+   * @param {string} root
+   * @param {string | null} on
+   */
+  async loadDiscardContext(root, on) {
+    const [statusRes, worktreesRes, gitlinksRes, headRes] = await Promise.all([
+      exec(
+        "git",
+        [
+          ...READ,
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--no-renames",
+          "--untracked-files=all",
+          "--ignored=matching",
+        ],
+        { cwd: root, on }
+      ),
+      exec("git", [...READ, "worktree", "list", "--porcelain"], { cwd: root, on }),
+      exec("git", [...READ, "ls-files", "--stage", "-z"], { cwd: root, on }),
+      exec("git", [...READ, "rev-parse", "--verify", "HEAD"], { cwd: root, on }),
+    ]);
+    const entries = parseStatusEntries(statusRes.code === 0 ? statusRes.stdout : "");
+    const prefixes = linkedWorktreePrefixes(
+      root,
+      worktreesRes.code === 0 ? parseWorktreeList(worktreesRes.stdout) : []
+    );
+    const gitlinks = parseGitlinks(gitlinksRes.code === 0 ? gitlinksRes.stdout : "");
+    const hasHead = headRes.code === 0;
+    const changed = [...new Set(entries.filter((entry) => !entry.state.ignored).map((entry) => entry.path))];
+    const headPaths = hasHead ? await this.loadHeadPaths(root, on, changed) : new Set();
+    return { entries, prefixes, gitlinks, hasHead, headPaths };
+  }
+
+  /**
+   * Resolves which changed paths exist in HEAD. Restoring AA/AU/UU conflicts
+   * must use HEAD's real copy, never the porcelain letters, which describe
+   * both merge parents.
+   *
+   * @param {string} root
+   * @param {string | null} on
+   * @param {string[]} paths
+   * @returns {Promise<Set<string>>}
+   */
+  async loadHeadPaths(root, on, paths) {
+    const headPaths = new Set();
+    const unique = [...new Set(paths ?? [])].filter((path) => path && !path.endsWith("/"));
+    for (let i = 0; i < unique.length; i += 100) {
+      const chunk = unique.slice(i, i + 100);
+      const r = await exec(
+        "git",
+        [...READ, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", ...chunk],
+        { cwd: root, on }
+      );
+      if (r.code !== 0) continue;
+      for (const path of r.stdout.split("\0")) {
+        if (path) headPaths.add(path);
+      }
+    }
+    return headPaths;
+  }
+
+  /** Updates the Discard All dialog from a plan without touching Git or disk. */
+  applyDiscardPlanCounts(dialog, plan) {
+    dialog.plan = plan;
+    dialog.fileCount = plan.counts.tracked + plan.counts.stagedNew + plan.counts.untracked + plan.counts.intent;
+    dialog.trackedCount = plan.counts.tracked;
+    dialog.stagedNewCount = plan.counts.stagedNew;
+    dialog.newCount = plan.untracked.length;
+    dialog.addedCount = plan.unstage.length;
+    dialog.hasStaged =
+      plan.restore.length > 0 || plan.unstage.length > 0 || plan.intent.length > 0;
+    dialog.deletedCount = plan.delete.length;
+  }
+
+  /**
+   * Checks one file's real HEAD copy before the per-file discard dialog says
+   * whether it will restore or delete it.
+   */
+  prepareDiscardFile(cx) {
+    const dialog = this.modalDialog;
+    if (!dialog || dialog.type !== "discard-file" || !this.root) return;
+    const root = this.root;
+    const on = this.on;
+    const file = dialog.file;
+    cx.spawn(async (cx) => {
+      let inHead = false;
+      if (this.hasHead) {
+        const r = await exec(
+          "git",
+          [...READ, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", file.path],
+          { cwd: root, on }
+        );
+        inHead = r.code === 0 && r.stdout.split("\0").includes(file.path);
+      }
+      if (this.modalDialog !== dialog) return;
+      dialog.inHead = inHead;
+      dialog.deletes = discardFileArgs(file.path, file.state, { inHead }).deletes;
+      dialog.checking = false;
+      cx.notify();
+    });
+  }
+
+  /**
+   * Builds the initial Discard All plan from the full status, HEAD, gitlinks
+   * and nested worktrees. The plan is required before the button enables, so
+   * collisions are known before the confirmation can run.
+   */
+  prepareDiscardAll(cx) {
+    const dialog = this.modalDialog;
+    if (!dialog || dialog.type !== "discard-all" || !this.root) return;
+    const root = this.root;
+    const on = this.on ?? null;
+    // Bind the confirmation to the exact repository and machine it opened on.
+    // submitModal refuses to run it after a space/repository switch.
+    dialog.root = root;
+    dialog.on = on;
+    cx.spawn(async (cx) => {
+      try {
+        const context = await this.loadDiscardContext(root, on);
+        if (this.modalDialog !== dialog) return;
+        dialog.context = context;
+        this.refreshDiscardAllPlan(dialog);
+      } catch (err) {
+        if (this.modalDialog === dialog) {
+          dialog.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (this.modalDialog === dialog) {
+          dialog.checking = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  /** Recomputes the plan when the untracked-deletion toggle changes. */
+  refreshDiscardAllPlan(dialog = this.modalDialog) {
+    if (!dialog || dialog.type !== "discard-all" || !dialog.context) return;
+    const plan = discardAllPlan(dialog.context.entries, {
+      hasHead: dialog.context.hasHead,
+      headPaths: dialog.context.headPaths,
+      linkedWorktreePrefixes: dialog.context.prefixes,
+      gitlinks: dialog.context.gitlinks,
+      deleteUntracked: dialog.deleteUntracked,
+    });
+    this.applyDiscardPlanCounts(dialog, plan);
+    dialog.signature = plan.signature;
+  }
+
+  /** True when HEAD is already contained in its upstream, so amending it rewrites pushed history. */
+  headIsPushed() {
+    return Boolean(this.upstream) && this.hasHead && this.ahead === 0;
+  }
+
+  /** The current commit context, used to invalidate stale Amend responses. */
+  commitContext() {
+    return { root: this.root, on: this.on ?? null, hash: this.headHash ?? null };
+  }
+
+  /** The commit box presentation derived from the current state. */
+  currentCommitBoxState() {
+    return commitBoxState({
+      busy: this.busy,
+      amend: this.commitAmend,
+      amendLoading: this.commitAmendLoading,
+      amendTarget: this.commitAmendTarget,
+      context: this.commitContext(),
+      hasHead: this.hasHead,
+      stagedCount: this.stagedCount,
+      message: this.commitMessage,
+    });
+  }
+
+  /**
+   * Drops Amend when the checkout, machine or HEAD changed. The typed draft
+   * comes back, so a repository switch never leaves HEAD's old message in the
+   * box and never loses what the person typed.
+   */
+  syncCommitContext(root, on, hash) {
+    if (this.commitAmend || this.commitAmendLoading) {
+      // A load still in flight is bound to the HEAD seen when it started. A
+      // later refresh for the same checkout/commit must not cancel it, but a
+      // different repository, machine or HEAD must.
+      const target = this.commitAmendTarget ?? this.commitAmendPending;
+      const matches =
+        target &&
+        target.root === (root ?? null) &&
+        target.on === (on ?? null) &&
+        (target.hash ? target.hash === (hash ?? null) : true);
+      if (!matches) {
+        this.commitAmendToken = (this.commitAmendToken ?? 0) + 1;
+        this.commitAmend = false;
+        this.commitAmendLoading = false;
+        this.commitAmendTarget = null;
+        this.commitAmendPending = null;
+        this.commitError = null;
+        this.commitInput?.set_value(this.commitDraft);
+        this.commitMessage = this.commitDraft;
+      }
+    }
+    this.headHash = hash ?? null;
+    this.commitAmendLoading = Boolean(this.commitAmendLoading && this.commitAmend);
+  }
+
+  resetCommitBox() {
+    this.commitAmendToken = (this.commitAmendToken ?? 0) + 1;
+    this.commitRequestToken = (this.commitRequestToken ?? 0) + 1;
+    this.commitTyping = false;
+    this.commitAmend = false;
+    this.commitAmendLoading = false;
+    this.commitAmendTarget = null;
+    this.commitAmendPending = null;
+    this.commitDraft = "";
+    this.commitError = null;
+    this.commitMessage = "";
+    this.commitInput?.set_value("");
+  }
+
+  /** Amend on loads HEAD's message; amend off brings back the draft. */
+  toggleCommitAmend(cx) {
+    if (this.busy) return;
+    if (this.commitAmend) {
+      this.commitAmendToken = (this.commitAmendToken ?? 0) + 1;
+      this.commitAmend = false;
+      this.commitAmendLoading = false;
+      this.commitAmendTarget = null;
+      this.commitAmendPending = null;
+      this.commitError = null;
+      this.commitInput.set_value(this.commitDraft);
+      this.commitMessage = this.commitDraft;
+      cx.notify();
+      return;
+    }
+    if (!this.hasHead || !this.root) return;
+    const root = this.root;
+    const on = this.on ?? null;
+    const token = (this.commitAmendToken ?? 0) + 1;
+    this.commitAmendToken = token;
+    this.commitDraft = this.commitInput.value();
+    this.commitAmend = true;
+    this.commitAmendLoading = true;
+    this.commitAmendTarget = null;
+    this.commitAmendPending = { root, on, hash: this.headHash ?? null };
+    this.commitError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      // Hash and message in one read so the loaded message is bound to the
+      // exact commit the Amend will rewrite.
+      const r = await exec("git", [...READ, "log", "-1", "--format=%H%x1f%B", "HEAD"], { cwd: root, on });
+      if (
+        token !== this.commitAmendToken ||
+        !this.commitAmend ||
+        this.root !== root ||
+        (this.on ?? null) !== on
+      ) {
+        return;
+      }
+      if (r.code !== 0) {
+        this.commitAmend = false;
+        this.commitAmendLoading = false;
+        this.commitAmendTarget = null;
+        this.commitAmendPending = null;
+        this.commitInput.set_value(this.commitDraft);
+        this.commitMessage = this.commitDraft;
+        this.commitError = (r.stderr || r.stdout).trim() || "Could not read the HEAD commit message";
+        cx.notify();
+        return;
+      }
+      const separator = r.stdout.indexOf("\x1f");
+      const hash = separator >= 0 ? r.stdout.slice(0, separator).trim() : "";
+      const message = (separator >= 0 ? r.stdout.slice(separator + 1) : r.stdout).replace(/\s+$/, "");
+      if (!hash || (this.headHash && this.headHash !== hash)) {
+        this.commitAmend = false;
+        this.commitAmendLoading = false;
+        this.commitAmendTarget = null;
+        this.commitAmendPending = null;
+        this.commitInput.set_value(this.commitDraft);
+        this.commitMessage = this.commitDraft;
+        this.commitError = "HEAD changed while loading the commit message. Turn Amend on again.";
+        cx.notify();
+        return;
+      }
+      this.commitAmendTarget = amendTarget(root, on, hash);
+      this.commitAmendPending = null;
+      this.commitAmendLoading = false;
+      this.commitInput.set_value(message);
+      this.commitMessage = message;
+      cx.notify();
+    });
+  }
+
+  /** Why the Commit button is disabled, or null when it can run. */
+  commitBlocker() {
+    return commitBoxState({
+      busy: this.busy,
+      amend: this.commitAmend,
+      amendLoading: this.commitAmendLoading,
+      amendTarget: this.commitAmendTarget,
+      context: this.commitContext(),
+      hasHead: this.hasHead,
+      stagedCount: this.stagedCount,
+      message: this.commitMessage,
+    }).blocker;
+  }
+
+  /** Commits the staged changes (or amends the exact HEAD the box loaded). */
+  commitChanges(cx) {
+    const box = this.currentCommitBoxState();
+    if (this.busy || !this.root || box.blocker) return;
+    const root = this.root;
+    const on = this.on ?? null;
+    const amend = this.commitAmend;
+    const target = this.commitAmendTarget;
+    if (amend && !amendTargetMatches(target, this.commitContext())) return;
+    const message = this.commitInput.value().trim();
+    const token = (this.commitRequestToken ?? 0) + 1;
+    this.commitRequestToken = token;
+    this.busy = true;
+    this.commitError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", [...NON_INTERACTIVE, ...commitArgs(message, amend)], { cwd: root, on });
+        // A response for a checkout the person already left must not write
+        // into the new repository's box.
+        if (token !== this.commitRequestToken) return;
+        if (r.code !== 0) {
+          this.commitError = (r.stderr || r.stdout).trim().slice(0, 2000) || `git commit failed with code ${r.code}`;
+          notify({ title: amend ? "Amend failed" : "Commit failed", body: this.commitError.slice(0, 300), level: "error" });
+          return;
+        }
+        const head = await exec("git", [...READ, "log", "-1", "--format=%h%x1f%s", "HEAD"], { cwd: root, on });
+        if (token !== this.commitRequestToken) return;
+        const [shortHash, subject] = head.code === 0 ? head.stdout.trim().split("\x1f") : ["", message.split("\n")[0]];
+        if (this.root === root && (this.on ?? null) === on) {
+          this.resetCommitBox();
+          // A clean tree removes the commit box, and its blur never arrives.
+          this.handle.focus();
+        }
+        notify({
+          title: amend ? "Commit amended" : "Committed",
+          body: shortHash ? `${shortHash} ${subject}` : subject,
+          level: "success",
+        });
+        this.refresh(cx);
+      } catch (err) {
+        if (token === this.commitRequestToken) {
+          this.commitError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
   handleKeyDown(e, cx) {
     if (e.key === "escape") {
       if (this.modalDialog) {
@@ -4351,8 +5090,9 @@ export default class GitGraph extends View {
         cx.notify();
         return;
       }
-      if (this.typing) {
+      if (this.typing || this.commitTyping) {
         this.typing = false;
+        this.commitTyping = false;
         this.handle.focus();
         cx.notify();
         return;
@@ -4376,6 +5116,8 @@ export default class GitGraph extends View {
     }
 
     if (this.modalDialog) return;
+    // Letters and arrows belong to the commit message while it is focused.
+    if (this.commitTyping) return;
 
     if (e.key === "r" && !this.typing) {
       this.refresh(cx, { remoteTags: true, manual: true });
@@ -5130,10 +5872,10 @@ export default class GitGraph extends View {
    * Without the mod it stays visibly disabled and explains what to install in
    * both its tooltip and a click toast.
    */
-  renderOpenFileButton(path, t, cx, revealed) {
+  renderOpenFileButton(path, t, cx, revealed, key = path) {
     const available = this.fileEditorAvailable === true;
     return h_flex()
-      .id(`open-file-${path}`)
+      .id(`open-file-${key}`)
       .flex_none()
       .p(3)
       .rounded(4)
@@ -5153,8 +5895,13 @@ export default class GitGraph extends View {
       .child(svg("mods/git-graph/icons/open-file.svg").size(12));
   }
 
-  /** One VS Code-style folder or file row in the changes tree. */
-  renderTreeRow(row, t, cx) {
+  /**
+   * One VS Code-style folder or file row in the changes tree. `group` keeps
+   * ids, hover and folder collapse apart when a path is listed under both
+   * Staged Changes and Changes.
+   */
+  renderTreeRow(row, t, cx, group = null) {
+    const key = group ? `${group}:${row.path}` : row.path;
     const isFileSelected = !row.isDir && this.selectedFile === row.path;
     const iconPath = row.isDir ? FOLDER_ICON_PATH : fileIconPath(row.name, isLightColor(t.background));
     const status = row.status || "M";
@@ -5167,7 +5914,7 @@ export default class GitGraph extends View {
       : `${row.path}\n${statusLabel(status)} · ${notDiffable}`;
 
     return h_flex()
-      .id(`${row.isDir ? "dir" : "file"}-${row.path}`)
+      .id(`${row.isDir ? "dir" : "file"}-${key}`)
       .h(24)
       .flex_none()
       .w_full()
@@ -5180,19 +5927,22 @@ export default class GitGraph extends View {
       .cursor_pointer()
       .on_hover((hovered, cx) => {
         if (hovered) {
-          if (this.hoveredFilePath !== row.path) {
-            this.hoveredFilePath = row.path;
+          if (this.hoveredFilePath !== key) {
+            this.hoveredFilePath = key;
             cx.notify();
           }
-        } else if (this.hoveredFilePath === row.path) {
+        } else if (this.hoveredFilePath === key) {
           this.hoveredFilePath = null;
           cx.notify();
         }
       })
       .on_click((_e, cx) => {
-        if (row.isDir) this.toggleFolder(row.path, cx);
-        else if (diffable) this.openDiffTab(row.path, cx);
-        else {
+        if (row.isDir) this.toggleFolder(key, cx);
+        else if (diffable) {
+          this.openDiffTab(row.path, cx, {
+            side: group === "staged" ? "staged" : group === "changes" ? "unstaged" : null,
+          });
+        } else {
           this.selectedFile = row.path;
           cx.notify();
         }
@@ -5242,7 +5992,7 @@ export default class GitGraph extends View {
               .child(row.name)
           )
           .when(!row.isDir && !row.file?.nestedRepo, (e) =>
-            e.child(this.renderOpenFileButton(row.path, t, cx, this.hoveredFilePath === row.path))
+            e.child(this.renderOpenFileButton(row.path, t, cx, this.hoveredFilePath === key, key))
           )
           // Keep the status letter and line counts right-aligned even though the
           // open-file button now hugs the file name instead of floating right.
@@ -5301,7 +6051,111 @@ export default class GitGraph extends View {
       );
   }
 
+  /**
+   * The working tree's files split like VS Code's Source Control view: a
+   * Staged Changes group (index vs HEAD) above a Changes group (working tree
+   * vs index, plus untracked files). A partly staged file is listed in both,
+   * each with that side's status letter and line counts.
+   */
+  workingTreeGroups() {
+    const staged = [];
+    const changes = [];
+    for (const f of this.workingTreeFiles) {
+      const state = f.state;
+      if (!state) continue;
+      if (state.staged) {
+        staged.push({ ...f, group: "staged", status: state.indexStatus, add: f.stagedAdd, del: f.stagedDel });
+      }
+      if (state.unstaged) {
+        const counts = state.fresh || state.conflict ? {} : { add: f.unstagedAdd, del: f.unstagedDel };
+        changes.push({ ...f, group: "changes", status: state.worktreeStatus, ...counts });
+      }
+    }
+    return [
+      { id: "staged", label: "Staged Changes", files: staged },
+      { id: "changes", label: "Changes", files: changes },
+    ].filter((g) => g.files.length > 0);
+  }
+
+  renderWorkingTreeGroup(group, t, cx) {
+    const prefix = `${group.id}:`;
+    const collapsed = new Set(
+      [...this.collapsedFolders].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+    );
+    const open = !this.collapsedGroups.has(group.id);
+    const rows = open ? flattenFileTree(buildFileTree(group.files), 0, collapsed, []) : [];
+    const count = group.files.length;
+    return v_flex()
+      .id(`tree-group-${group.id}`)
+      .flex_none()
+      .w_full()
+      .child(
+        h_flex()
+          .id(`tree-group-header-${group.id}`)
+          .h(24)
+          .flex_none()
+          .px(8)
+          .gap(6)
+          .items_center()
+          .bg(color(t.raised))
+          .border_b(1)
+          .border_color(color(t.border))
+          .cursor_pointer()
+          .hover((s) => s.bg(color(t.hover)))
+          .tooltip(
+            group.id === "staged"
+              ? `${count} file${count === 1 ? "" : "s"} staged for the next commit\nClick to ${open ? "collapse" : "expand"}`
+              : `${count} file${count === 1 ? "" : "s"} with unstaged changes\nClick to ${open ? "collapse" : "expand"}`
+          )
+          .on_click((_e, cx) => {
+            if (open) this.collapsedGroups.add(group.id);
+            else this.collapsedGroups.delete(group.id);
+            cx.notify();
+          })
+          .child(
+            svg(open ? "mods/git-graph/icons/chevron-down.svg" : "mods/git-graph/icons/chevron-right.svg")
+              .size(10)
+              .flex_none()
+              .text_color(color(t.dim))
+          )
+          .child(div().text_size(11).font_semibold().text_color(color(t.foreground)).child(group.label))
+          .child(div().flex_1())
+          .child(
+            div()
+              .min_w(18)
+              .h(16)
+              .px(5)
+              .rounded_full()
+              .flex()
+              .items_center()
+              .justify_center()
+              .bg(color(group.id === "staged" ? t.ansi2 + "33" : t.border))
+              .text_size(9)
+              .font_medium()
+              .text_color(color(group.id === "staged" ? t.ansi2 : t.muted))
+              .child(String(count))
+          )
+      )
+      .children(rows.map((row) => this.renderTreeRow(row, t, cx, group.id)));
+  }
+
   renderTreeList(t, cx) {
+    if (this.selectedCommit?.isWorkingTree) {
+      return v_flex()
+        .id("tree-file-list")
+        .flex_1()
+        .min_h(0)
+        .w_full()
+        .child(
+          v_flex()
+            .id("tree-file-rows")
+            .flex_1()
+            .min_h(0)
+            .overflow_y_scrollbar()
+            .pb(3)
+            .children(this.workingTreeGroups().map((g) => this.renderWorkingTreeGroup(g, t, cx)))
+        );
+    }
     const tree = buildFileTree(this.commitFiles);
     const rows = flattenFileTree(tree, 0, this.collapsedFolders, []);
     const folderPaths = this.allFolderPaths(tree);
@@ -5698,6 +6552,144 @@ export default class GitGraph extends View {
       .child(message);
   }
 
+  /** Message field, Amend toggle and Commit button above the working-tree files. */
+  renderCommitBox(t, cx) {
+    const box = this.currentCommitBoxState();
+    const blocker = box.blocker;
+    const enabled = box.enabled;
+    const amend = this.commitAmend;
+    const pushed = amend && this.headIsPushed();
+    const staged = this.stagedCount;
+    const hint = blocker
+      ? blocker
+      : amend
+        ? staged > 0
+          ? `Adds ${staged} staged file${staged === 1 ? "" : "s"} to HEAD and replaces its message`
+          : "Replaces HEAD's message"
+        : `${staged} staged file${staged === 1 ? "" : "s"}`;
+    return v_flex()
+      .id("commit-box")
+      .flex_none()
+      .p(8)
+      .gap(6)
+      .border_b(1)
+      .border_color(color(t.border))
+      .child(
+        Textarea.new(this.commitInput)
+          .id("commit-message-input")
+          .w_full()
+          .h(64)
+          .px(8)
+          .py(6)
+          .rounded(6)
+          .border_1()
+          .border_color(color(this.commitTyping ? t.accent : t.border))
+          .bg(color(t.background))
+          .text_size(11)
+          .text_color(color(t.foreground))
+      )
+      .when(pushed, (e) =>
+        e.child(
+          div()
+            .id("commit-amend-pushed-warning")
+            .p(6)
+            .rounded(6)
+            .bg(color(t.ansi3 + "18"))
+            .border_1()
+            .border_color(color(t.ansi3 + "44"))
+            .text_size(10.5)
+            .text_color(color(t.ansi3))
+            .whitespace_normal()
+            .child(
+              `⚠️ HEAD is already on ${this.upstream}. Amending rewrites a pushed commit; publishing it afterwards needs a force push.`
+            )
+        )
+      )
+      .when(Boolean(this.commitError), (e) =>
+        e.child(
+          div()
+            .id("commit-error")
+            .max_h(120)
+            .overflow_y_scrollbar()
+            .p(6)
+            .rounded(6)
+            .bg(color(t.ansi1 + "18"))
+            .border_1()
+            .border_color(color(t.ansi1 + "44"))
+            .text_size(10.5)
+            .text_color(color(t.ansi1))
+            .font_family(String(settings().font_family ?? "JetBrains Mono"))
+            .whitespace_normal()
+            .child(this.commitError || "")
+        )
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(
+            h_flex()
+              .id("commit-amend-toggle")
+              .flex_none()
+              .gap(5)
+              .items_center()
+              .when(this.hasHead && !this.busy, (e) =>
+                e.cursor_pointer().on_click((_e, cx) => this.toggleCommitAmend(cx))
+              )
+              .when(!this.hasHead || this.busy, (e) => e.opacity(0.45).cursor_not_allowed())
+              .tooltip(
+                this.commitAmendLoading
+                  ? "Loading HEAD's commit message…"
+                  : this.hasHead
+                    ? "Amend the last commit: loads its message, and adds any staged changes to it"
+                    : "Nothing to amend before the first commit"
+              )
+              .child(
+                div()
+                  .size(14)
+                  .rounded(3)
+                  .border_1()
+                  .border_color(color(amend ? t.accent : t.border))
+                  .bg(color(amend ? t.accent : t.background))
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .when(amend, (box) =>
+                    box.child(svg("mods/git-graph/icons/check.svg").size(10).text_color(color(t.accent_foreground)))
+                  )
+              )
+              .child(div().text_size(11).text_color(color(t.dim)).child("Amend"))
+          )
+          .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(color(t.muted)).child(hint))
+          .child(
+            h_flex()
+              .id("commit-btn")
+              .flex_none()
+              .px(12)
+              .py(4)
+              .gap(5)
+              .items_center()
+              .rounded(6)
+              .bg(color(enabled ? t.solid : t.raised))
+              .border_1()
+              .border_color(color(enabled ? t.solid : t.border))
+              .text_size(11)
+              .font_semibold()
+              .text_color(color(enabled ? t.solid_foreground : t.muted))
+              .when(enabled, (e) => e.cursor_pointer().on_click((_e, cx) => this.commitChanges(cx)))
+              .when(!enabled, (e) => e.cursor_not_allowed())
+              .tooltip(
+                blocker ||
+                  (amend
+                    ? "git commit --amend with this message"
+                    : `git commit: ${staged} staged file${staged === 1 ? "" : "s"}, unstaged changes stay`)
+              )
+              .child(svg("mods/git-graph/icons/commit.svg").size(11))
+              .child(box.label)
+          )
+      );
+  }
+
   renderDetailsPanel(t, isCompact, cx) {
     const c = this.selectedCommit;
     if (!c) return null;
@@ -5778,8 +6770,9 @@ export default class GitGraph extends View {
           )
       )
       // Panel Body: the commit message and the changed-file tree. They stack in
-      // a narrow pane and share two columns in a wide one. Files open their diff
-      // in a dedicated tab instead of a cramped inline editor.
+      // a narrow pane and share two columns in a wide one. With the working tree
+      // selected, the commit box takes the message's place. Files open their
+      // diff in a dedicated tab instead of a cramped inline editor.
       .when(layout.columns, (e) =>
         e.child(
           h_flex()
@@ -5788,7 +6781,17 @@ export default class GitGraph extends View {
             // h_flex centers its children on the cross axis; the tree column
             // needs the row's full height so its scroll region can resolve.
             .items_stretch()
-            .child(this.renderCommitMessage(fullMsg, t, isCompact, layout))
+            .child(
+              c.isWorkingTree
+                ? v_flex()
+                    .w(layout.messageWidth)
+                    .h_full()
+                    .min_h(0)
+                    .border_r(1)
+                    .border_color(color(t.border))
+                    .child(this.renderCommitBox(t, cx))
+                : this.renderCommitMessage(fullMsg, t, isCompact, layout)
+            )
             .child(
               v_flex()
                 .flex_1()
@@ -5804,7 +6807,10 @@ export default class GitGraph extends View {
           v_flex()
             .flex_1()
             .min_h(0)
-            .child(this.renderCommitMessage(fullMsg, t, isCompact, layout))
+            .when(Boolean(c.isWorkingTree), (box) => box.child(this.renderCommitBox(t, cx)))
+            .when(!c.isWorkingTree, (box) =>
+              box.child(this.renderCommitMessage(fullMsg, t, isCompact, layout))
+            )
             .child(this.renderTreeList(t, cx))
         )
       );
@@ -7867,6 +8873,8 @@ export default class GitGraph extends View {
     if (cMenu.type === "working-tree") {
       const count = this.workingTreeFiles.length;
       const latest = this.stashes[0] || null;
+      const unstagedCount = this.workingTreeFiles.filter((f) => f.state?.unstaged).length;
+      const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
       return div()
         .id("context-menu-backdrop")
         .absolute()
@@ -7903,6 +8911,38 @@ export default class GitGraph extends View {
                     .font_semibold()
                     .child(`Working Tree · ${count} uncommitted file${count === 1 ? "" : "s"}`)
                 )
+            )
+            .child(div().h(1).bg(color(t.border)).my(3))
+            .child(
+              menuItem(
+                "wtmenu-stage-all",
+                "Stage All Changes",
+                "mods/git-graph/icons/plus.svg",
+                (cx) => this.stageAll(cx),
+                unstagedCount > 0 ? `${plural(unstagedCount, "file")} with unstaged changes` : "Everything is staged",
+                unstagedCount === 0
+              )
+            )
+            .child(
+              menuItem(
+                "wtmenu-unstage-all",
+                "Unstage All",
+                "mods/git-graph/icons/minus.svg",
+                (cx) => this.unstageAll(cx),
+                this.stagedCount > 0 ? `${plural(this.stagedCount, "staged file")}` : "Nothing staged",
+                this.stagedCount === 0
+              )
+            )
+            .child(
+              menuItem(
+                "wtmenu-discard-all",
+                "Discard All Changes…",
+                "mods/git-graph/icons/discard.svg",
+                (cx) => this.openModal("discard-all", null, cx),
+                `${plural(count, "file")} · cannot be undone`,
+                count === 0,
+                true
+              )
             )
             .child(div().h(1).bg(color(t.border)).my(3))
             .child(
@@ -8356,19 +9396,29 @@ export default class GitGraph extends View {
       const path = file.path;
       const normPath = this.root && path.startsWith(this.root + "/") ? path.slice(this.root.length + 1) : path;
       const absolutePath = resolveRepoPath(this.root, normPath);
-      const nestedRepo = file.nestedRepo === true;
+      const nestedRepo =
+        file.nestedRepo === true ||
+        file.file?.nestedRepo === true ||
+        normPath.endsWith("/") ||
+        isGitlinkPath(normPath, this.gitlinks ?? []);
       const canShowFile = this.fileEditorAvailable === true && !nestedRepo;
       const diffable = isDiffable(normPath, file.file ?? file);
-      // Discarding only makes sense for uncommitted changes, never for a
-      // commit's or stash's file list.
-      const wtFile = this.selectedCommit?.isWorkingTree
-        ? this.workingTreeFiles.find((f) => f.path === normPath)
+      // Commit files have no index state: only working-tree files can be
+      // staged, unstaged or discarded. Nested repositories stay read-only.
+      const state = this.selectedCommit?.isWorkingTree ? file.file?.state : null;
+      const wtFile = state ? { ...file.file, path: normPath } : null;
+      const group = file.file?.group ?? file.group ?? null;
+      const diffSide = this.selectedCommit?.isWorkingTree
+        ? group === "staged"
+          ? "staged"
+          : "unstaged"
         : null;
-      const discardBlocked = nestedRepo
-        ? "Nested repository cannot be discarded from here"
-        : this.busy
-          ? "Another git action is running"
-          : null;
+      const discardBlocked =
+        nestedRepo || isGitlinkPath(normPath, this.gitlinks ?? [])
+          ? "Nested repository cannot be discarded from here"
+          : this.busy
+            ? "Another git action is running"
+            : null;
 
       return div()
         .id("context-menu-backdrop")
@@ -8412,12 +9462,45 @@ export default class GitGraph extends View {
                 )
             )
             .child(div().h(1).bg(color(t.border)).my(3))
+            .when(Boolean(state?.unstaged), (e) =>
+              e.child(
+                menuItem(
+                  "fmenu-stage",
+                  "Stage",
+                  "mods/git-graph/icons/plus.svg",
+                  (cx) => this.stageFile(wtFile, cx),
+                  state?.conflict ? "Marks the conflict as resolved" : null
+                )
+              )
+            )
+            .when(Boolean(state?.staged), (e) =>
+              e.child(
+                menuItem("fmenu-unstage", "Unstage", "mods/git-graph/icons/minus.svg", (cx) =>
+                  this.unstageFile(wtFile, cx)
+                )
+              )
+            )
+            .when(Boolean(state), (e) =>
+              e
+                .child(
+                  menuItem(
+                    "fmenu-discard",
+                    "Discard Changes…",
+                    "mods/git-graph/icons/discard.svg",
+                    (cx) => this.openModal("discard-file", { file: wtFile }, cx),
+                    null,
+                    false,
+                    true
+                  )
+                )
+                .child(div().h(1).bg(color(t.border)).my(3))
+            )
             .child(
               menuItem(
                 "fmenu-show-diff",
                 "Show Diff",
                 "mods/git-graph/icons/file.svg",
-                (cx) => this.openDiffTab(normPath, cx),
+                (cx) => this.openDiffTab(normPath, cx, { side: diffSide }),
                 diffable ? null : nestedRepo ? "Nested repository cannot be diffed" : "Binary file cannot be diffed",
                 !diffable
               )
@@ -8482,7 +9565,7 @@ export default class GitGraph extends View {
           .absolute()
           .left(cMenu.x)
           .top(cMenu.y)
-          .w(240)
+          .w(cMenu.menuWidth || 300)
           .p(4)
           .rounded(8)
           .bg(color(t.popover))
@@ -8718,6 +9801,12 @@ export default class GitGraph extends View {
                           ? `Delete Tag '${dialog.tag}'`
                           : dialog.type === "clean-model"
                           ? "AI commit model"
+                          : dialog.type === "discard-file"
+                          ? dialog.deletes
+                            ? `Delete '${dialog.file.path.split("/").pop()}'`
+                            : `Discard Changes to '${dialog.file.path.split("/").pop()}'`
+                          : dialog.type === "discard-all"
+                          ? "Discard All Changes"
                           : dialog.type === "stash"
                           ? dialog.stashStaged
                             ? "Stash Staged Changes"
@@ -8726,10 +9815,6 @@ export default class GitGraph extends View {
                           ? `Unstash ${dialog.stashRef || "Latest"}`
                           : dialog.type === "drop-stash"
                           ? `Drop ${dialog.stashRef || "Stash"}`
-                          : dialog.type === "discard-file"
-                          ? dialog.untracked
-                            ? "Delete Untracked File"
-                            : "Discard File Changes"
                           : dialog.type === "publish"
                           ? "Publish to GitHub"
                           : dialog.type === "clone"
@@ -8821,6 +9906,16 @@ export default class GitGraph extends View {
                               : `Choose where to delete '${dialog.tag}'`
                       : dialog.type === "clean-model"
                       ? `Currently configured to use ${cleanModelLabel(dialog.activeModel || this.cleanAgentModelLabel())}. Choose a model or click Start agent.`
+                      : dialog.type === "discard-file"
+                      ? dialog.checking
+                        ? `Checking whether HEAD has '${dialog.file.path}'…`
+                        : dialog.file.state.fresh
+                          ? `'${dialog.file.path}' is untracked. Discarding deletes the file.`
+                          : dialog.deletes
+                            ? `'${dialog.file.path}' has no HEAD copy. Discarding removes it from the index and deletes the file.`
+                            : `Restore '${dialog.file.path}' from HEAD, dropping its staged and unstaged changes.`
+                      : dialog.type === "discard-all"
+                      ? `Discard tracked changes in ${dialog.fileCount} file${dialog.fileCount === 1 ? "" : "s"}: ${dialog.trackedCount} restored from HEAD, ${dialog.stagedNewCount || 0} staged new file${(dialog.stagedNewCount || 0) === 1 ? "" : "s"} unstaged and kept, ${dialog.deleteUntracked ? `${dialog.deletedCount || 0} confirmed untracked file${(dialog.deletedCount || 0) === 1 ? "" : "s"} deleted` : "untracked files kept"}.`
                       : dialog.type === "stash"
                       ? dialog.stashStaged
                         ? "Save only the staged changes to a new stash, leaving unstaged edits in place"
@@ -8829,10 +9924,6 @@ export default class GitGraph extends View {
                       ? `Apply "${dialog.stashSubject || dialog.stashRef}" and remove it from the stash list`
                       : dialog.type === "drop-stash"
                       ? `Permanently remove "${dialog.stashSubject || dialog.stashRef}" from the stash list`
-                      : dialog.type === "discard-file"
-                      ? dialog.untracked
-                        ? `Delete the untracked file ${dialog.filePath}`
-                        : `Restore ${dialog.filePath} to HEAD, dropping its staged and unstaged changes`
                       : dialog.type === "publish"
                       ? `Create a new GitHub repository${dialog.account ? ` as @${dialog.account}` : ""} and push '${this.currentBranch}'`
                       : dialog.type === "clone"
@@ -9013,9 +10104,11 @@ export default class GitGraph extends View {
                 .text_size(10.5)
                 .text_color(color(t.ansi1))
                 .child(
-                  dialog.untracked
+                  dialog.file.state.fresh
                     ? "⚠️ The file is not tracked by Git, so deleting it cannot be undone."
-                    : "⚠️ Uncommitted edits to this file are lost. This cannot be undone."
+                    : dialog.deletes
+                      ? "⚠️ The file has no HEAD copy. Deleting it from the index and disk cannot be undone."
+                      : "⚠️ Uncommitted edits to this file are lost. This cannot be undone."
                 )
             )
           )
@@ -9645,6 +10738,72 @@ export default class GitGraph extends View {
                 )
             )
           )
+          // Discard: optional deletion of untracked files, then the warning.
+          .when(dialog.type === "discard-all" && dialog.newCount > 0, (e) =>
+            e
+              .child(
+                h_flex()
+                  .id("modal-discard-untracked-toggle")
+                  .gap(6)
+                  .items_center()
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    this.modalDialog.deleteUntracked = !this.modalDialog.deleteUntracked;
+                    this.modalDialog.error = null;
+                    // The toggle changes the exact deletion set; recompute and
+                    // store its signature for the submit revalidation.
+                    this.refreshDiscardAllPlan();
+                    cx.notify();
+                  })
+                  .child(
+                    div()
+                      .size(14)
+                      .rounded(3)
+                      .border_1()
+                      .border_color(color(dialog.deleteUntracked ? t.ansi1 : t.border))
+                      .bg(color(dialog.deleteUntracked ? t.ansi1 : t.background))
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .when(dialog.deleteUntracked, (box) =>
+                        box.child(svg("mods/git-graph/icons/check.svg").size(10).text_color(color(t.solid_foreground)))
+                      )
+                  )
+                  .child(
+                    div()
+                      .text_size(11)
+                      .text_color(color(t.dim))
+                      .child(`Also delete ${dialog.newCount} untracked file${dialog.newCount === 1 ? "" : "s"}`)
+                  )
+              )
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(color(t.muted))
+                  .child(
+                    dialog.checking
+                      ? "Checking HEAD, collisions and nested repositories…"
+                      : dialog.deleteUntracked
+                        ? "Deletes only the untracked files confirmed here, one explicit path at a time. Ignored files, newly added files, submodules and nested repositories stay."
+                        : dialog.addedCount
+                          ? `Untracked files are kept, even when one collides with a path being restored. ${dialog.addedCount} newly added file${dialog.addedCount === 1 ? " is" : "s are"} unstaged and kept too.`
+                          : "Untracked and ignored files are kept; only tracked changes are restored."
+                  )
+              )
+          )
+          .when(dialog.type === "discard-file" || dialog.type === "discard-all", (e) =>
+            e.child(
+              div()
+                .p(8)
+                .rounded(6)
+                .bg(color(t.ansi1 + "18"))
+                .border_1()
+                .border_color(color(t.ansi1 + "44"))
+                .text_size(10.5)
+                .text_color(color(t.ansi1))
+                .child("⚠️ This cannot be undone.")
+            )
+          )
           // Stash inputs: optional message and untracked-files choice.
           .when(dialog.type === "stash", (e) =>
             e
@@ -9822,7 +10981,7 @@ export default class GitGraph extends View {
                   .bg(color(
                     dialog.type === "reset" && dialog.resetMode === "hard"
                       ? t.ansi1
-                      : dialog.type === "confirm-delete-branch" || dialog.type === "confirm-delete-worktree-branch" || dialog.type === "confirm-delete-remote-branch" || dialog.type === "delete-tag" || dialog.type === "drop-stash" || dialog.type === "discard-file" || dialog.type === "force-push"
+                      : dialog.type === "confirm-delete-branch" || dialog.type === "confirm-delete-worktree-branch" || dialog.type === "confirm-delete-remote-branch" || dialog.type === "delete-tag" || dialog.type === "drop-stash" || dialog.type === "discard-file" || dialog.type === "discard-all" || dialog.type === "force-push"
                       ? t.ansi1
                       : t.solid
                   ))
@@ -9844,7 +11003,10 @@ export default class GitGraph extends View {
                   .when(dialog.type === "delete-tag" && (dialog.checking || !dialog.target), (e) =>
                     e.opacity(0.5).cursor_not_allowed()
                   )
-                  .disabled(dialog.type === "delete-tag" && (Boolean(dialog.checking) || !dialog.target))
+                  .disabled(
+                    (dialog.type === "delete-tag" && (Boolean(dialog.checking) || !dialog.target)) ||
+                      ((dialog.type === "discard-file" || dialog.type === "discard-all") && dialog.checking)
+                  )
                   .on_click((_e, cx) => this.submitModal(cx))
                   .child(
                     this.busy || this.installingOpencode || dialog.installing
@@ -9860,7 +11022,7 @@ export default class GitGraph extends View {
                         ? "Unstashing…"
                         : dialog.type === "drop-stash"
                         ? "Dropping…"
-                        : dialog.type === "discard-file"
+                        : dialog.type === "discard-file" || dialog.type === "discard-all"
                         ? "Discarding…"
                         : dialog.type === "clone"
                         ? "Cloning…"
@@ -9886,9 +11048,13 @@ export default class GitGraph extends View {
                       : dialog.type === "drop-stash"
                       ? "Drop Stash"
                       : dialog.type === "discard-file"
-                      ? dialog.untracked
+                      ? dialog.deletes
                         ? "Delete File"
                         : "Discard Changes"
+                      : dialog.type === "discard-all"
+                      ? dialog.deleteUntracked
+                        ? "Discard All and Delete"
+                        : "Discard All"
                       : dialog.type === "publish"
                       ? "Create & Push"
                       : dialog.type === "clone"
