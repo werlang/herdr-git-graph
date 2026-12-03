@@ -135,17 +135,11 @@ import {
 // height, so either one can take nearly the whole split.
 const SPLIT_PANE_MIN = 40;
 // The split's state lives in the app-wide shared store, not the mod's localStorage: that
-// storage is per space, so a collapse saved in one space was simply absent in the next.
+// storage is per space, so a share saved in one space was simply absent in the next.
 const DETAILS_SHARE_KEY = "git-graph.detailsShare";
-// Whether the details pane is collapsed: kept with the share, so the split reopens the
-// way it was left as well as at the height it was left.
-const DETAILS_COLLAPSED_KEY = "git-graph.detailsCollapsed";
 // Whether the details pane was closed entirely (✕ Close or Esc): its own state, because
 // a refresh must not select the working-tree row again and reopen what was closed.
 const DETAILS_CLOSED_KEY = "git-graph.detailsClosed";
-// Dragging the divider down past this share (the details pane under 2% of the split)
-// collapses it instead of shrinking it to nothing; the share it had stays for reopening.
-const DRAG_CLOSE_SHARE = 0.02;
 // The split's last measured height, for the panel and for a full tab, kept while the mod
 // is loaded: a view built again when the panel comes back starts from it, so its first
 // frame already has the details pane at its height.
@@ -158,11 +152,6 @@ const SPLIT_HANDLE = 6;
 function readDetailsShare() {
   const saved = shared(DETAILS_SHARE_KEY);
   return clampDetailsShare(saved == null ? 0.5 : Number(saved));
-}
-
-/** Whether the details pane was left collapsed; open when the key is unset. */
-function readDetailsCollapsed() {
-  return shared(DETAILS_COLLAPSED_KEY) === true;
 }
 
 /** Whether the details pane was left closed (no commit selected); open when the key is unset. */
@@ -541,7 +530,6 @@ export default class GitGraph extends View {
     // it outlives a restart and follows the person from space to space.
     this.splitHeight = lastSplitHeight[splitPlace()];
     this.detailsShare = readDetailsShare();
-    this.detailsCollapsed = readDetailsCollapsed();
     this.detailsClosed = readDetailsClosed();
     this.splitDrag = null;
     this.manualRoot = null;
@@ -1428,20 +1416,19 @@ export default class GitGraph extends View {
     }
   }
 
-  /** The details pane's height: zero while collapsed, else its share of the split. */
+  /** The details pane's height: its share of the split. */
   detailsHeight() {
-    return detailsPaneHeight(this.splitHeight, this.detailsShare, this.detailsCollapsed, SPLIT_HANDLE, SPLIT_PANE_MIN);
+    return detailsPaneHeight(this.splitHeight, this.detailsShare, SPLIT_HANDLE, SPLIT_PANE_MIN);
   }
 
   /**
-   * Keeps the split the way it was left: the share and whether the pane is collapsed both
-   * go to the shared store, so every space's copy opens it unchanged.
+   * Keeps the split the way it was left: the share goes to the shared store, so every
+   * space's copy opens it unchanged.
    */
   saveSplitState(cx) {
     // Only write what changed: every setShared re-renders every copy of the mod, and a
     // drag ends on each hover-out of the split.
     if (shared(DETAILS_SHARE_KEY) !== this.detailsShare) setShared(DETAILS_SHARE_KEY, this.detailsShare);
-    if (shared(DETAILS_COLLAPSED_KEY) !== this.detailsCollapsed) setShared(DETAILS_COLLAPSED_KEY, this.detailsCollapsed);
     if (cx) cx.notify();
   }
 
@@ -1453,7 +1440,6 @@ export default class GitGraph extends View {
   syncSplitState() {
     if (this.splitDrag) return;
     this.detailsShare = readDetailsShare();
-    this.detailsCollapsed = readDetailsCollapsed();
     this.detailsClosed = readDetailsClosed();
   }
 
@@ -1467,40 +1453,22 @@ export default class GitGraph extends View {
     setShared(DETAILS_CLOSED_KEY, closed);
   }
 
-  /** Hides the details pane or brings it back at the share it had. */
-  toggleDetailsCollapsed(cx) {
-    this.detailsCollapsed = !this.detailsCollapsed;
-    this.saveSplitState(cx);
-  }
-
   /** A press on the divider: the drag follows the pointer from here. */
   startSplitDrag(e, cx) {
     cx.stop_propagation();
-    // A collapsed pane drags back up from zero, so the pointer opens it from the divider.
-    this.splitDrag = { y: e.position.y, share: this.detailsCollapsed ? 0 : this.detailsShare };
+    this.splitDrag = { y: e.position.y, share: this.detailsShare };
     cx.notify();
   }
 
-  /**
-   * The pointer moving over the split while the divider is held: up gives the details pane
-   * more, and dragging past the floor collapses it rather than leaving a sliver.
-   */
+  /** The pointer moving over the split while the divider is held: up gives the details pane more. */
   dragSplit(e, cx) {
     const drag = this.splitDrag;
     const room = this.splitHeight - SPLIT_HANDLE;
     if (!drag || !(room > 0)) return;
     const zoom = Number(settings()?.zoom) || 1;
     const raw = drag.share - (e.position.y - drag.y) / zoom / room;
-    if (raw <= DRAG_CLOSE_SHARE) {
-      if (!this.detailsCollapsed) {
-        this.detailsCollapsed = true;
-        cx.notify();
-      }
-      return;
-    }
     const share = clampDetailsShare(raw);
-    if (this.detailsCollapsed || share !== this.detailsShare) {
-      this.detailsCollapsed = false;
+    if (share !== this.detailsShare) {
       this.detailsShare = share;
       cx.notify();
     }
@@ -2794,11 +2762,8 @@ export default class GitGraph extends View {
     this.collapsedFolders.clear();
     // Closing the pane is a state of its own, so it survives refreshes and space
     // switches; picking a commit again opens it.
-    const wasCollapsed = this.detailsCollapsed;
-    this.detailsCollapsed = false;
     this.setDetailsClosed(true);
-    if (wasCollapsed) this.saveSplitState(cx);
-    else if (cx) cx.notify();
+    if (cx) cx.notify();
   }
 
   selectWorkingTree(cx) {
@@ -6859,32 +6824,6 @@ export default class GitGraph extends View {
       .child(div().h(1).w_full().bg(color(this.splitDrag ? t.accent : t.border)));
   }
 
-  /**
-   * The bar a collapsed details pane leaves: the selected commit's subject and a way back
-   * in. It sits on the divider, so the pane can also be dragged open from here.
-   */
-  renderCollapsedDetails(t) {
-    const subject = this.selectedCommit ? this.selectedCommit.subject : "";
-    return h_flex()
-      .id("git-graph-details-collapsed")
-      .h(26)
-      .w_full()
-      .flex_none()
-      .px(10)
-      .gap(6)
-      .items_center()
-      .bg(color(t.background))
-      .border_t(1)
-      .border_color(color(t.border))
-      .cursor_pointer()
-      .hover((s) => s.bg(color(t.hover)))
-      .on_click((_e, cx) => this.toggleDetailsCollapsed(cx))
-      .child(svg("mods/git-graph/icons/chevron-up.svg").size(12).text_color(color(t.muted)))
-      .child(div().text_size(11).text_color(color(t.muted)).child("Details"))
-      .child(div().flex_1())
-      .child(div().min_w(0).truncate().text_size(11).text_color(color(t.dim)).child(subject));
-  }
-
   renderDetailsPanel(t, isCompact, cx) {
     const c = this.selectedCommit;
     if (!c) return null;
@@ -6949,17 +6888,6 @@ export default class GitGraph extends View {
                 .text_color(color(t.muted))
                 .child(`${c.author} · ${formatRelativeTime(c.timestamp)}`)
             )
-          )
-          .child(
-            div()
-              .id("collapse-details-btn")
-              .px(5)
-              .py(3)
-              .rounded(6)
-              .cursor_pointer()
-              .hover((s) => s.bg(color(t.hover)))
-              .on_click((_e, cx) => this.toggleDetailsCollapsed(cx))
-              .child(svg("mods/git-graph/icons/chevron-down.svg").size(12).text_color(color(t.muted)))
           )
           .child(
             div()
@@ -11711,15 +11639,12 @@ export default class GitGraph extends View {
             e
               .child(v_flex().flex_1().min_h(0).child(this.renderCommitArea(t, isCompact, cx)))
               .child(this.renderSplitHandle(t))
-              .when(this.detailsCollapsed, (s) => s.child(this.renderCollapsedDetails(t)))
-              .when(!this.detailsCollapsed, (s) =>
-                s.child(
-                  v_flex()
-                    .h(this.detailsHeight())
-                    .flex_none()
-                    .min_h(0)
-                    .child(this.renderDetailsPanel(t, isCompact, cx))
-                )
+              .child(
+                v_flex()
+                  .h(this.detailsHeight())
+                  .flex_none()
+                  .min_h(0)
+                  .child(this.renderDetailsPanel(t, isCompact, cx))
               )
           )
           .when(!this.selectedCommit || this.splitHeight === 0, (e) => e.child(this.renderCommitArea(t, isCompact, cx)))

@@ -2733,16 +2733,13 @@ test("clampDetailsShare: keeps the details pane between 5% and 95%", () => {
   assert.equal(clampDetailsShare(/** @type {any} */ ("0.3")), 0.5);
 });
 
-test("detailsPaneHeight: collapsed takes nothing, open keeps both panes a minimum", () => {
-  // Collapsed is a remembered state, not a share: even the tallest split gives it nothing.
-  assert.equal(detailsPaneHeight(900, 0.5, true), 0);
-  assert.equal(detailsPaneHeight(900, 0.95, true), 0);
+test("detailsPaneHeight: open keeps both panes a minimum", () => {
   // A split with room: the share minus the divider, and both panes keep 40px.
-  assert.equal(detailsPaneHeight(1000, 0.5, false, 6, 40), Math.round((1000 - 6) * 0.5));
-  assert.equal(detailsPaneHeight(1000, 0.95, false, 6, 40), Math.round((1000 - 6) * 0.95));
-  assert.equal(detailsPaneHeight(1000, 0.05, false, 6, 40), Math.round((1000 - 6) * 0.05));
+  assert.equal(detailsPaneHeight(1000, 0.5, 6, 40), Math.round((1000 - 6) * 0.5));
+  assert.equal(detailsPaneHeight(1000, 0.95, 6, 40), Math.round((1000 - 6) * 0.95));
+  assert.equal(detailsPaneHeight(1000, 0.05, 6, 40), Math.round((1000 - 6) * 0.05));
   // No room at all, and a split too short for two minimum panes.
-  assert.equal(detailsPaneHeight(0, 0.5, false, 6, 40), 0);
-  assert.equal(detailsPaneHeight(Number.NaN, 0.5, false, 6, 40), 0);
-  assert.equal(detailsPaneHeight(40, 0.5, false, 6, 40), 17);
+  assert.equal(detailsPaneHeight(0, 0.5, 6, 40), 0);
+  assert.equal(detailsPaneHeight(Number.NaN, 0.5, 6, 40), 0);
+  assert.equal(detailsPaneHeight(40, 0.5, 6, 40), 17);
 });
