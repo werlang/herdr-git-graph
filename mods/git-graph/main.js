@@ -6016,6 +6016,40 @@ export default class GitGraph extends View {
   }
 
   /**
+   * Hover action that stages or unstages one working-tree file. A Changes row
+   * shows + and a Staged Changes row shows −, so the same slot always moves the
+   * file between the two groups. The slot occupies its width even when hidden,
+   * so revealing it does not shift the file name.
+   */
+  renderStageToggleButton(row, t, cx, revealed, group, key) {
+    const staged = group === "staged";
+    const path = row.path;
+    const file = { ...row.file, path };
+    const tip = staged
+      ? "Unstage changes"
+      : row.file?.state?.conflict
+      ? "Stage changes (marks the conflict as resolved)"
+      : "Stage changes";
+    return h_flex()
+      .id(`stage-toggle-${key}`)
+      .flex_none()
+      .p(3)
+      .rounded(4)
+      .opacity(revealed ? 1 : 0)
+      .cursor_pointer()
+      .hover((s) => s.bg(color(this.selectedFile === path ? t.hover : t.selected)))
+      .text_color(color(staged ? t.muted : t.ansi2))
+      .tooltip(tip)
+      .on_click((_e, cx) => {
+        // The row's own click would open the diff; the button only moves the file.
+        cx.stop_propagation();
+        if (staged) this.unstageFile(file, cx);
+        else this.stageFile(file, cx);
+      })
+      .child(svg(staged ? "mods/git-graph/icons/minus.svg" : "mods/git-graph/icons/plus.svg").size(12));
+  }
+
+  /**
    * One VS Code-style folder or file row in the changes tree. `group` keeps
    * ids, hover and folder collapse apart when a path is listed under both
    * Staged Changes and Changes.
@@ -6110,6 +6144,16 @@ export default class GitGraph extends View {
               .when(row.isDir, (e) => e.font_medium())
               .text_color(color(t.foreground))
               .child(row.name)
+          )
+          .when(
+            Boolean(this.selectedCommit?.isWorkingTree) &&
+              !row.isDir &&
+              Boolean(row.file?.state) &&
+              !row.file?.nestedRepo,
+            (e) =>
+              e.child(
+                this.renderStageToggleButton(row, t, cx, this.hoveredFilePath === key, group, key)
+              )
           )
           .when(!row.isDir && !row.file?.nestedRepo, (e) =>
             e.child(this.renderOpenFileButton(row.path, t, cx, this.hoveredFilePath === key, key))
@@ -6240,6 +6284,49 @@ export default class GitGraph extends View {
           )
           .child(div().text_size(11).font_semibold().text_color(color(t.foreground)).child(group.label))
           .child(div().flex_1())
+          // Discard All mirrors the WIP row's action: it confirms first and can
+          // also delete untracked files. It sits left of the group's +/− so the
+          // destructive action is never adjacent to the count badge.
+          .when(group.id === "changes", (e) =>
+            e.child(
+              h_flex()
+                .id("tree-group-discard-all")
+                .flex_none()
+                .p(3)
+                .rounded(4)
+                .cursor_pointer()
+                .hover((s) => s.bg(color(t.selected)))
+                .text_color(color(t.ansi1))
+                .tooltip("Discard all changes… (cannot be undone)")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.openModal("discard-all", null, cx);
+                })
+                .child(svg("mods/git-graph/icons/discard.svg").size(12))
+            )
+          )
+          // Group shortcut: Changes stages everything, Staged Changes unstages it.
+          // Stopping propagation keeps the header's collapse toggle untouched.
+          .child(
+            h_flex()
+              .id(`tree-group-action-${group.id}`)
+              .flex_none()
+              .p(3)
+              .rounded(4)
+              .cursor_pointer()
+              .hover((s) => s.bg(color(t.selected)))
+              .text_color(color(group.id === "staged" ? t.muted : t.ansi2))
+              .tooltip(group.id === "staged" ? "Unstage all changes" : "Stage all changes")
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (group.id === "staged") this.unstageAll(cx);
+                else this.stageAll(cx);
+              })
+              .child(
+                svg(group.id === "staged" ? "mods/git-graph/icons/minus.svg" : "mods/git-graph/icons/plus.svg")
+                  .size(12)
+              )
+          )
           .child(
             div()
               .min_w(18)
@@ -9614,20 +9701,23 @@ export default class GitGraph extends View {
                 )
               )
             )
-            .when(Boolean(state), (e) =>
-              e
-                .child(
-                  menuItem(
-                    "fmenu-discard",
-                    "Discard Changes…",
-                    "mods/git-graph/icons/discard.svg",
-                    (cx) => this.openModal("discard-file", { file: wtFile }, cx),
-                    null,
-                    false,
-                    true
-                  )
+            // Stage, Unstage and Discard change the index, unlike the read-only items
+            // below, so one divider closes their group.
+            .when(Boolean(state?.unstaged) && group !== "staged", (e) =>
+              e.child(
+                menuItem(
+                  "fmenu-discard",
+                  "Discard Changes…",
+                  "mods/git-graph/icons/discard.svg",
+                  (cx) => this.openModal("discard-file", { file: wtFile }, cx),
+                  discardBlocked,
+                  Boolean(discardBlocked),
+                  true
                 )
-                .child(div().h(1).bg(color(t.border)).my(3))
+              )
+            )
+            .when(Boolean(state?.staged) || Boolean(state?.unstaged), (e) =>
+              e.child(div().h(1).bg(color(t.border)).my(3))
             )
             .child(
               menuItem(
@@ -9666,21 +9756,6 @@ export default class GitGraph extends View {
                 },
                 absolutePath
               )
-            )
-            .when(Boolean(wtFile), (e) =>
-              e
-                .child(div().h(1).bg(color(t.border)).my(3))
-                .child(
-                  menuItem(
-                    "fmenu-discard",
-                    "Discard Changes…",
-                    "mods/git-graph/icons/trash.svg",
-                    (cx) => this.openModal("discard-file", wtFile, cx),
-                    discardBlocked,
-                    Boolean(discardBlocked),
-                    true
-                  )
-                )
             )
         );
     }
