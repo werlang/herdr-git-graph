@@ -3777,3 +3777,24 @@ export function clampDetailsShare(share) {
   if (typeof share !== "number" || !Number.isFinite(share)) return 0.5;
   return Math.min(0.95, Math.max(0.05, share));
 }
+
+/**
+ * The details pane's height inside the commit list + details split: its share of the
+ * room the divider leaves, with both panes kept a minimum. A collapsed pane takes no
+ * height at all, and a split too short for two minimum panes gives the pane nothing so
+ * the list can use the whole box.
+ *
+ * @param {number} splitHeight Measured height of the split box.
+ * @param {number} share Details pane's share, 0..1.
+ * @param {boolean} collapsed
+ * @param {number} [handle] Height of the divider itself.
+ * @param {number} [minPane] Smallest height either pane may take.
+ * @returns {number}
+ */
+export function detailsPaneHeight(splitHeight, share, collapsed, handle = 6, minPane = 40) {
+  if (collapsed) return 0;
+  const room = (Number.isFinite(splitHeight) ? splitHeight : 0) - handle;
+  if (!(room > 0)) return 0;
+  const min = Math.min(minPane, Math.floor(room / 2));
+  return Math.round(Math.min(room - min, Math.max(min, room * clampDetailsShare(share))));
+}
