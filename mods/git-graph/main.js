@@ -134,10 +134,15 @@ import {
 // The details pane and the commit list above it can each be dragged down to this
 // height, so either one can take nearly the whole split.
 const SPLIT_PANE_MIN = 40;
-const DETAILS_SHARE_KEY = "detailsShare";
+// The split's state lives in the app-wide shared store, not the mod's localStorage: that
+// storage is per space, so a collapse saved in one space was simply absent in the next.
+const DETAILS_SHARE_KEY = "git-graph.detailsShare";
 // Whether the details pane is collapsed: kept with the share, so the split reopens the
 // way it was left as well as at the height it was left.
-const DETAILS_COLLAPSED_KEY = "detailsCollapsed";
+const DETAILS_COLLAPSED_KEY = "git-graph.detailsCollapsed";
+// Whether the details pane was closed entirely (✕ Close or Esc): its own state, because
+// a refresh must not select the working-tree row again and reopen what was closed.
+const DETAILS_CLOSED_KEY = "git-graph.detailsClosed";
 // Dragging the divider down past this share (the details pane under 2% of the split)
 // collapses it instead of shrinking it to nothing; the share it had stays for reopening.
 const DRAG_CLOSE_SHARE = 0.02;
@@ -149,23 +154,20 @@ const splitPlace = () => (props()?.panel ? "panel" : "tab");
 // The divider between the commit list and the details pane: what it takes to grab it.
 const SPLIT_HANDLE = 6;
 
-/** The details pane's share of the split from the mod's localStorage; half when unset. */
+/** The details pane's share of the split from the shared store every copy reads; half when unset. */
 function readDetailsShare() {
-  try {
-    const saved = localStorage.getItem(DETAILS_SHARE_KEY);
-    return clampDetailsShare(saved == null ? 0.5 : Number(saved));
-  } catch {
-    return 0.5;
-  }
+  const saved = shared(DETAILS_SHARE_KEY);
+  return clampDetailsShare(saved == null ? 0.5 : Number(saved));
 }
 
-/** Whether the details pane was left collapsed; open when the key is unset or unreadable. */
+/** Whether the details pane was left collapsed; open when the key is unset. */
 function readDetailsCollapsed() {
-  try {
-    return localStorage.getItem(DETAILS_COLLAPSED_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return shared(DETAILS_COLLAPSED_KEY) === true;
+}
+
+/** Whether the details pane was left closed (no commit selected); open when the key is unset. */
+function readDetailsClosed() {
+  return shared(DETAILS_CLOSED_KEY) === true;
 }
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -535,11 +537,12 @@ export default class GitGraph extends View {
     this.width = 0;
     this.height = 0;
     // Height of the commit list + details split, measured, and the details pane's share
-    // of it: half to start, then whatever the last drag left, kept in the mod's own
-    // localStorage so it outlives a restart.
+    // of it: half to start, then whatever was left last, read from the shared store so
+    // it outlives a restart and follows the person from space to space.
     this.splitHeight = lastSplitHeight[splitPlace()];
     this.detailsShare = readDetailsShare();
     this.detailsCollapsed = readDetailsCollapsed();
+    this.detailsClosed = readDetailsClosed();
     this.splitDrag = null;
     this.manualRoot = null;
     // Machine that owns `manualRoot`. A folder picked locally runs git here,
@@ -1432,14 +1435,36 @@ export default class GitGraph extends View {
 
   /**
    * Keeps the split the way it was left: the share and whether the pane is collapsed both
-   * go to the mod's own localStorage, so a reload or a rebuilt panel opens it unchanged.
+   * go to the shared store, so every space's copy opens it unchanged.
    */
   saveSplitState(cx) {
-    try {
-      localStorage.setItem(DETAILS_SHARE_KEY, String(this.detailsShare));
-      localStorage.setItem(DETAILS_COLLAPSED_KEY, this.detailsCollapsed ? "1" : "0");
-    } catch {}
+    // Only write what changed: every setShared re-renders every copy of the mod, and a
+    // drag ends on each hover-out of the split.
+    if (shared(DETAILS_SHARE_KEY) !== this.detailsShare) setShared(DETAILS_SHARE_KEY, this.detailsShare);
+    if (shared(DETAILS_COLLAPSED_KEY) !== this.detailsCollapsed) setShared(DETAILS_COLLAPSED_KEY, this.detailsCollapsed);
     if (cx) cx.notify();
+  }
+
+  /**
+   * Re-reads the split every copy of the mod shares. Another space's copy keeps the same
+   * pane, so switching back reads what was left there instead of this view's stale fields.
+   * A drag in progress owns the values until it ends.
+   */
+  syncSplitState() {
+    if (this.splitDrag) return;
+    this.detailsShare = readDetailsShare();
+    this.detailsCollapsed = readDetailsCollapsed();
+    this.detailsClosed = readDetailsClosed();
+  }
+
+  /**
+   * Remembers that the details pane is closed (✕ Close, Esc) or open again (a commit or
+   * the working-tree row was selected), for every space and across restarts.
+   */
+  setDetailsClosed(closed) {
+    if (this.detailsClosed === closed) return;
+    this.detailsClosed = closed;
+    setShared(DETAILS_CLOSED_KEY, closed);
   }
 
   /** Hides the details pane or brings it back at the share it had. */
@@ -1945,10 +1970,14 @@ export default class GitGraph extends View {
           this.clearSelection(cx);
         }
       }
-    } else if (this.workingTreeFiles.length > 0) {
-      this.selectWorkingTree(cx);
-    } else if (this.commits.length > 0) {
-      this.selectCommit(this.commits[0], cx);
+    } else if (!this.detailsClosed) {
+      // A closed pane stays closed: a refresh must not select the working-tree row (or
+      // the newest commit) and reopen what the person closed.
+      if (this.workingTreeFiles.length > 0) {
+        this.selectWorkingTree(cx);
+      } else if (this.commits.length > 0) {
+        this.selectCommit(this.commits[0], cx);
+      }
     }
   }
 
@@ -2763,7 +2792,13 @@ export default class GitGraph extends View {
     this.commitFiles = [];
     this.selectedFile = null;
     this.collapsedFolders.clear();
-    if (cx) cx.notify();
+    // Closing the pane is a state of its own, so it survives refreshes and space
+    // switches; picking a commit again opens it.
+    const wasCollapsed = this.detailsCollapsed;
+    this.detailsCollapsed = false;
+    this.setDetailsClosed(true);
+    if (wasCollapsed) this.saveSplitState(cx);
+    else if (cx) cx.notify();
   }
 
   selectWorkingTree(cx) {
@@ -2783,6 +2818,7 @@ export default class GitGraph extends View {
     this.commitFiles = this.workingTreeFiles;
     this.selectedFile = null;
     this.collapsedFolders.clear();
+    this.setDetailsClosed(false);
     cx.notify();
   }
 
@@ -2791,6 +2827,7 @@ export default class GitGraph extends View {
       return;
     }
     this.selectedCommit = commit;
+    this.setDetailsClosed(false);
     this.selectedFile = null;
     this.collapsedFolders.clear();
 
@@ -11348,6 +11385,9 @@ export default class GitGraph extends View {
     }
     const visible = this.isViewVisible();
     this.wasVisible = visible;
+    // Every copy of the mod shares one split, so a space switch shows what was left in
+    // the other space rather than this view's fields from before the switch.
+    this.syncSplitState();
     const t = theme();
     const p = props();
     // Docked in a layout panel (Herdr's Changes slot, for example): draw a card
