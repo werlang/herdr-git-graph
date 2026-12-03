@@ -79,6 +79,7 @@ import {
   cloneDestination,
   SPACE_ACTIONS_MOD,
   parseTreeAgentSession,
+  extractCommitMessage,
   contextMenuPosition,
   isPeekingTerminal,
   resolvePeekTransition,
@@ -2403,6 +2404,21 @@ test("parseTreeAgentSession: parses session data for outcomes, errors, and justi
   const longResult = parseTreeAgentSession(longSession);
   assert.equal(longResult.justification.length, 248);
   assert.equal(longResult.justification.endsWith("…"), true);
+});
+
+test("extractCommitMessage: sentinel, fence and plain replies become one message", () => {
+  assert.equal(extractCommitMessage("feat(ui): add stage buttons"), "feat(ui): add stage buttons");
+  assert.equal(
+    extractCommitMessage("Here you go:\n\n```text\nfix(graph): keep lanes stable\n\nBody line.\n```\n"),
+    "fix(graph): keep lanes stable\n\nBody line."
+  );
+  assert.equal(
+    extractCommitMessage('Intro\n\n<<<COMMIT_MESSAGE\ndocs: explain the message button\nCOMMIT_MESSAGE>>>\nOutro'),
+    "docs: explain the message button"
+  );
+  assert.equal(extractCommitMessage('  "chore: strip wrapping quotes"  '), "chore: strip wrapping quotes");
+  assert.equal(extractCommitMessage(""), "");
+  assert.equal(extractCommitMessage(null), "");
 });
 
 test("contextMenuPosition: calculates pane-relative coordinates and flips or clamps within bounds", () => {

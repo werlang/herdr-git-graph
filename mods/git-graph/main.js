@@ -64,6 +64,7 @@ import {
   isDiffable,
   isBinaryDiff,
   parseTreeAgentSession,
+  extractCommitMessage,
   highlightRows,
   buildDiffView,
   lineSegments,
@@ -200,6 +201,13 @@ const CLEAN_AGENT_WORKER_KEY = "git-graph.activeTreeAgent";
 // even when no view of that checkout is open.
 const CLEAN_AGENT_WORKER_KEYS_KEY = "git-graph.activeTreeAgentKeys";
 const CLEAN_AGENT_LABEL = "AI commit worker";
+// A message-only AI run uses the same worker machinery but its own keys: it reads
+// the staged diff and writes one commit message, never the tree. Keeping it apart
+// from the clean-worker key means the clean button's status cannot mask a message
+// run (or the other way around) while both share the terminal/toast lifecycle.
+const COMMIT_MSG_AGENT_KEY = "git-graph.activeCommitMessageAgent";
+const COMMIT_MSG_AGENT_KEYS_KEY = "git-graph.activeCommitMessageAgentKeys";
+const COMMIT_MSG_AGENT_LABEL = "AI commit message";
 // A new commit above this many changed lines is worth a second look: the
 // worker may have bundled several features into one file instead of slicing
 // the hunks. The finish toast names it for review instead of claiming success.
@@ -571,6 +579,8 @@ export default class GitGraph extends View {
     this.treeAgentStartingKeys = new Set(); // space keys whose launch is in flight
     this.treeAgentChecks = new Map(); // space key -> { sessionId, at, inFlight }
     this.treeAgentModel = null; // last resolved model id
+    this.commitMsgStartingKeys = new Set(); // checkout keys whose message launch is in flight
+    this.commitMsgChecks = new Map(); // checkout key -> { sessionId, at, inFlight }
     this.cleanModelsCache = null; // { at, root, on, models } from `opencode models`
     this.cleanModelNoLow = new Set(); // model ids whose low variant this session rejected
     this.opencodeInstalled = props()?.noOpencode ? false : null; // boolean | null when unknown
@@ -640,7 +650,7 @@ export default class GitGraph extends View {
     });
     // OpenCode Mini does not report agent status; follow its session instead.
     // A worker may already be running, so settle it once right away.
-    if (this.hasTreeAgent()) {
+    if (this.hasTreeAgent() || this.hasMessageAgent()) {
       cx.timer.after(500, (cx) => this.pollTreeAgents(cx));
     }
     cx.timer.every(3000, (cx) => this.pollTreeAgents(cx));
@@ -3640,7 +3650,9 @@ export default class GitGraph extends View {
       setShared(CLEAN_AGENT_MODEL_KEY, chosen);
       this.treeAgentModel = chosen;
       this.closeModal(cx);
-      if (this.workingTreeFiles.length || this.inProgressOp) {
+      if (dialog.intent === "commit-message") {
+        this.startCommitMessageAgent(cx, chosen);
+      } else if (this.workingTreeFiles.length || this.inProgressOp) {
         this.startTreeAgent(cx, chosen);
       } else {
         notify({
@@ -6767,6 +6779,9 @@ export default class GitGraph extends View {
     const amend = this.commitAmend;
     const pushed = amend && this.headIsPushed();
     const staged = this.stagedCount;
+    const generating = this.commitMessageBusy();
+    const canGenerate =
+      staged > 0 && !this.busy && !generating && !this.treeAgentBusy() && !this.treeAgentStartingKeys.size;
     const hint = blocker
       ? blocker
       : amend
@@ -6870,8 +6885,43 @@ export default class GitGraph extends View {
           .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(color(t.muted)).child(hint))
           .child(
             h_flex()
+              .id("gen-commit-message-btn")
+              .flex_none()
+              .w(26)
+              .h(26)
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .bg(color(t.raised))
+              // Keep the sparkles recognizable when disabled: the shape and
+              // icon stay, only the button fades and stops responding.
+              .opacity(canGenerate || generating ? 1 : 0.55)
+              .border_1()
+              .border_color(color(generating ? t.accent : t.border))
+              .text_color(color(canGenerate || generating ? t.accent : t.muted))
+              .when(canGenerate, (e) =>
+                e
+                  .cursor_pointer()
+                  .hover((s) => s.bg(color(t.hover)))
+                  .on_click((_e, cx) => this.startCommitMessageAgent(cx))
+              )
+              .when(!canGenerate, (e) => e.cursor_not_allowed())
+              .tooltip(
+                generating
+                  ? "Generating a commit message from the staged diff…"
+                  : staged === 0
+                    ? "Stage changes first: the message is generated from the staged diff"
+                    : this.treeAgentBusy()
+                      ? "The AI commit worker is running"
+                      : "Generate a commit message from the staged diff"
+              )
+              .child(this.treeAgentGlyph(11, generating, t.accent))
+          )
+          .child(
+            h_flex()
               .id("commit-btn")
               .flex_none()
+              .h(26)
               .px(12)
               .py(4)
               .gap(5)
@@ -7407,6 +7457,101 @@ export default class GitGraph extends View {
     if (keys.includes(key)) setShared(CLEAN_AGENT_WORKER_KEYS_KEY, keys.filter((item) => item !== key));
   }
 
+  /**
+   * Shared-state key for the message-only worker of one checkout. It is a
+   * different key from the clean worker's so the two runs never overwrite each
+   * other's status.
+   *
+   * @param {string | null} root
+   * @param {string | null} on
+   * @returns {string}
+   */
+  messageAgentKeyForRepo(root, on) {
+    if (!root) return COMMIT_MSG_AGENT_KEY;
+    const scope = `${on ?? ""}|${normalizeCheckoutPath(root)}`;
+    return `${COMMIT_MSG_AGENT_KEY}.${encodeURIComponent(scope)}`;
+  }
+
+  /** Shared-state key for the message worker this copy shows and starts. */
+  messageAgentKey() {
+    return this.messageAgentKeyForRepo(this.root, this.on);
+  }
+
+  /** Worker keys recorded at message launch, including runs outside the current view. */
+  recordedMessageAgentKeys() {
+    const value = shared(COMMIT_MSG_AGENT_KEYS_KEY);
+    return Array.isArray(value) ? value.filter((key) => typeof key === "string") : [];
+  }
+
+  /** Every key that can hold a message worker. */
+  messageAgentKeys() {
+    const keys = new Set(this.recordedMessageAgentKeys());
+    keys.add(COMMIT_MSG_AGENT_KEY);
+    keys.add(this.messageAgentKey());
+    return [...keys];
+  }
+
+  /** Records a message key with a launch in flight so every copy starts polling it. */
+  rememberMessageAgentKey(key) {
+    const keys = this.recordedMessageAgentKeys();
+    if (!keys.includes(key)) setShared(COMMIT_MSG_AGENT_KEYS_KEY, [...keys, key]);
+  }
+
+  /** Drops a message key once its worker is claimed or its launch failed. */
+  forgetMessageAgentKey(key) {
+    const keys = this.recordedMessageAgentKeys();
+    if (keys.includes(key)) {
+      setShared(COMMIT_MSG_AGENT_KEYS_KEY, keys.filter((item) => item !== key));
+    }
+  }
+
+  /** True while any checkout still has a message worker recorded. */
+  hasMessageAgent() {
+    return this.messageAgentKeys().some((key) => Boolean(this.getMessageAgent(key)));
+  }
+
+  /**
+   * @param {string} [key]
+   * @returns {Record<string, any> | null}
+   */
+  getMessageAgent(key = this.messageAgentKey()) {
+    return shared(key) ?? null;
+  }
+
+  /**
+   * @param {Record<string, any> | null} agent
+   * @param {string} [key]
+   */
+  setMessageAgent(agent, key = this.messageAgentKey()) {
+    setShared(key, agent);
+  }
+
+  /**
+   * Atomically takes one checkout's message worker out of shared state. Only the
+   * copy that wins this claim applies the message and closes the terminal.
+   *
+   * @param {string} sessionId
+   * @param {string} [key]
+   * @returns {Record<string, any> | null}
+   */
+  claimMessageAgent(sessionId, key = this.messageAgentKey()) {
+    const current = this.getMessageAgent(key);
+    if (!current || current.sessionId !== sessionId) return null;
+    this.setMessageAgent(null, key);
+    this.forgetMessageAgentKey(key);
+    return current;
+  }
+
+  /** True while this checkout is generating a commit message. */
+  commitMessageBusy(key = this.messageAgentKey()) {
+    return this.commitMsgStartingKeys.has(key) || Boolean(this.getMessageAgent(key));
+  }
+
+  /** Every key polled for a background AI worker, clean or message-only. */
+  aiWorkerKeys() {
+    return [...new Set([...this.treeAgentKeys(), ...this.messageAgentKeys()])];
+  }
+
   /** True while any checkout still has a worker recorded. */
   hasTreeAgent() {
     return this.treeAgentKeys().some((key) => Boolean(this.getTreeAgent(key)));
@@ -7488,6 +7633,28 @@ export default class GitGraph extends View {
     return this.treeAgentKeys().some((otherKey) => {
       if (otherKey === key) return false;
       const agent = this.getTreeAgent(otherKey);
+      return (
+        Boolean(agent) &&
+        normalizeCheckoutPath(agent.root ?? "") === rootKey &&
+        (agent.on ?? null) === (on ?? null)
+      );
+    });
+  }
+
+  /**
+   * Whether another key is already generating a message for this exact
+   * checkout, such as a run started before a reload under the bare key.
+   *
+   * @param {string | null} root
+   * @param {string | null} on
+   * @returns {boolean}
+   */
+  messageAgentBusyElsewhere(root, on) {
+    const key = this.messageAgentKey();
+    const rootKey = normalizeCheckoutPath(root ?? "");
+    return this.messageAgentKeys().some((otherKey) => {
+      if (otherKey === key) return false;
+      const agent = this.getMessageAgent(otherKey);
       return (
         Boolean(agent) &&
         normalizeCheckoutPath(agent.root ?? "") === rootKey &&
@@ -7950,7 +8117,7 @@ export default class GitGraph extends View {
    * choice (right-click the toolbar button or the branch-menu entry) and as
    * the recovery path when the preferred model cannot start.
    */
-  openCleanAgentModelPicker(cx, error = null, provider = null) {
+  openCleanAgentModelPicker(cx, error = null, provider = null, intent = "clean") {
     this.closeContextMenu();
     const location = this.getLocation();
     const root = this.root || location.cwd;
@@ -7959,6 +8126,7 @@ export default class GitGraph extends View {
     const currentModel = this.cleanAgentModelLabel();
     const dialog = {
       type: "clean-model",
+      intent,
       models: [],
       selected: currentModel,
       activeModel: currentModel,
@@ -8048,8 +8216,9 @@ export default class GitGraph extends View {
    * @returns {string} the toast overlay id
    */
   showTreeAgentProgressToast(agent, model) {
+    const generatingMessage = agent?.kind === "commit-message";
     return notify({
-      title: `${CLEAN_AGENT_LABEL} is cleaning the tree`,
+      title: generatingMessage ? "Generating commit message" : `${CLEAN_AGENT_LABEL} is cleaning the tree`,
       body: `${this.treeAgentWhere(agent)} · ${cleanModelLabel(model)} · click to peek`,
       level: "info",
       icon: this.treeAgentSpinnerIcon(),
@@ -8088,7 +8257,7 @@ export default class GitGraph extends View {
     const win = herdrWindow();
     if (win && win.active === false) return;
     const f = focused();
-    for (const key of this.treeAgentKeys()) {
+    for (const key of this.aiWorkerKeys()) {
       const agent = this.getTreeAgent(key);
       if (!agent?.address) continue;
       const isPeeking = isPeekingTerminal(f, agent.address);
@@ -8127,7 +8296,7 @@ export default class GitGraph extends View {
    */
   pollTreeAgents(cx) {
     this.syncTreeAgentPeek(cx);
-    for (const key of this.treeAgentKeys()) {
+    for (const key of this.aiWorkerKeys()) {
       const agent = this.getTreeAgent(key);
       if (agent) this.pollTreeAgent(cx, key, agent);
     }
@@ -8284,6 +8453,10 @@ export default class GitGraph extends View {
    */
   checkTreeAgentFinished(cx, agent, key) {
     if (this.getTreeAgent(key)?.sessionId !== agent.sessionId) return;
+    if (agent.kind === "commit-message") {
+      this.checkCommitMessageAgentFinished(cx, agent, key);
+      return;
+    }
     const term = terminals().find((t) => t.address === agent.address);
     const live = agent.address ? Boolean(term) && term.state === "live" : true;
     const idleMs = Date.now() - (agent.idleSince || agent.startedAt || Date.now());
@@ -8465,6 +8638,133 @@ export default class GitGraph extends View {
   }
 
   /**
+   * One message-only worker's session went idle (or its terminal ended). The
+   * staged diff was already read by the model; this only collects the message
+   * it wrote, applies it to the commit box and closes the terminal. Only the
+   * visible view of that checkout applies it, so a run that finishes after
+   * switching spaces is picked up when that view polls again.
+   *
+   * @param {import("./gpui-kit.js").Context} cx
+   * @param {Record<string, any>} agent
+   * @param {string} key the message worker's checkout key
+   */
+  checkCommitMessageAgentFinished(cx, agent, key) {
+    if (this.getMessageAgent(key)?.sessionId !== agent.sessionId) return;
+    const term = terminals().find((t) => t.address === agent.address);
+    const live = agent.address ? Boolean(term) && term.state === "live" : true;
+    const idleMs = Date.now() - (agent.idleSince || agent.startedAt || Date.now());
+    const settled = live
+      ? agent.failed ||
+        (agent.busy === false &&
+          // Message runs are short; they do not need the clean worker's 30 s
+          // first-poll grace when the busy phase was never observed.
+          ((agent.sawBusy && idleMs >= 3000) || (!agent.sawBusy && idleMs >= 8000)))
+      : true;
+    if (!settled) return;
+    // The message can only land in this checkout's commit box.
+    if (key !== this.messageAgentKey() || !this.isViewVisible()) return;
+
+    const check = this.commitMsgChecks.get(key);
+    if (check?.inFlight) return;
+    if (check?.sessionId === agent.sessionId && Date.now() - check.at < 5000) return;
+    this.commitMsgChecks.set(key, { sessionId: agent.sessionId, at: Date.now(), inFlight: true });
+
+    cx.spawn(async (cx) => {
+      try {
+        const now = terminals().find((t) => t.address === agent.address);
+        if (now && now.state === "live" && agent.busy !== false && !agent.failed) return;
+
+        let message = "";
+        // Never trust an arbitrary path from shared state for cat/rm: only the
+        // hand-off file this module names is read and cleaned up.
+        const msgPath =
+          typeof agent.msgPath === "string" &&
+          /\/herdr-commit-message-[A-Za-z0-9-]+\.txt$/.test(agent.msgPath)
+            ? agent.msgPath
+            : null;
+        if (msgPath) {
+          const read = await exec("cat", [msgPath], { cwd: agent.root, on: agent.on });
+          if (this.getMessageAgent(key)?.sessionId !== agent.sessionId) return;
+          if (read.code === 0) message = extractCommitMessage(read.stdout);
+        }
+        const sessionInfo = await this.readTreeAgentSession(agent);
+        if (this.getMessageAgent(key)?.sessionId !== agent.sessionId) return;
+        if (!message) message = extractCommitMessage(sessionInfo.lastText);
+
+        // The hand-off file is never left behind, even when the run failed.
+        if (msgPath) {
+          await exec("rm", ["-f", msgPath], { cwd: agent.root, on: agent.on });
+        }
+
+        const claimed = this.claimMessageAgent(agent.sessionId, key);
+        if (!claimed) return;
+        this.commitMsgStartingKeys.delete(key);
+        this.closeTreeAgentToast(claimed);
+        this.closeTreeAgentTab(claimed);
+
+        if (message) {
+          const applied = this.applyGeneratedCommitMessage(message, claimed);
+          if (applied) {
+            notify({
+              title: "Commit message generated",
+              body: message.split("\n")[0].slice(0, 120),
+              level: "success",
+            });
+          } else {
+            notify({
+              title: "Commit message discarded",
+              body: "The commit box changed while the message was being generated.",
+              level: "info",
+            });
+          }
+        } else {
+          const detail =
+            sessionInfo.error?.errorMessage ||
+            (!live
+              ? "The worker terminal exited before producing a message."
+              : "The model finished without writing a commit message.");
+          notify({
+            title: "Could not generate a commit message",
+            body: `${this.treeAgentWhere(agent)} · ${detail.slice(0, 300)}`,
+            level: "error",
+          });
+        }
+        cx.notify();
+      } finally {
+        const latest = this.commitMsgChecks.get(key);
+        if (latest?.sessionId === agent.sessionId) latest.inFlight = false;
+        cx.notify();
+      }
+    });
+  }
+
+  /**
+   * Puts a generated message in the commit box, cancelling Amend first so the
+   * message always describes the staged diff instead of rewriting HEAD. Returns
+   * false when the commit box moved on (a commit ran, or the checkout changed)
+   * while the message was generated, so a stale message is never inserted.
+   *
+   * @param {string} message
+   * @param {{ root?: string | null; on?: string | null; requestToken?: number }} agent
+   * @returns {boolean}
+   */
+  applyGeneratedCommitMessage(message, agent) {
+    if (!message || !this.commitInput) return false;
+    if ((this.root ?? null) !== (agent.root ?? null) || (this.on ?? null) !== (agent.on ?? null)) return false;
+    if (agent.requestToken != null && agent.requestToken !== this.commitRequestToken) return false;
+    this.commitAmendToken = (this.commitAmendToken ?? 0) + 1;
+    this.commitAmend = false;
+    this.commitAmendLoading = false;
+    this.commitAmendTarget = null;
+    this.commitAmendPending = null;
+    this.commitInput.set_value(message);
+    this.commitMessage = message;
+    this.commitDraft = message;
+    this.commitError = null;
+    return true;
+  }
+
+  /**
    * Reports a worker that stopped with a dirty tree and offers another model.
    * Called only by the copy that claimed the worker.
    *
@@ -8583,15 +8883,15 @@ export default class GitGraph extends View {
     cx.notify();
   }
 
-  /** A unique, human-readable `hc run` name for the cleanup terminal. */
-  treeAgentName() {
+  /** A unique, human-readable `hc run` name for a background AI terminal. */
+  treeAgentName(prefix = "clean") {
     const slug =
       String(this.currentBranch || "tree")
         .toLowerCase()
         .replace(/[^a-z0-9_-]+/g, "-")
         .replace(/^-+|-+$/g, "")
         .slice(0, 22) || "tree";
-    const base = `clean-${slug}`.slice(0, 28);
+    const base = `${prefix}-${slug}`.slice(0, 28);
     let name = base;
     let suffix = 2;
     while (terminals().some((t) => t.name === name && t.state === "live")) {
@@ -8644,6 +8944,173 @@ export default class GitGraph extends View {
   }
 
   /**
+   * The first message the message-only agent receives. Very delimited: read the
+   * staged diff, write one commit message to a hand-off file, touch nothing.
+   *
+   * @param {string | null} msgPath absolute path the model writes the message to
+   * @returns {string}
+   */
+  commitMessagePrompt(msgPath) {
+    const branch = this.currentBranch || "HEAD";
+    const staged = this.workingTreeFiles.filter((f) => f.state?.staged);
+    const shown = staged.slice(0, 24).map((f) => {
+      const status = f.state?.conflict ? "U" : f.state?.indexStatus || f.status || "M";
+      return `- ${status} ${f.path}`;
+    });
+    if (staged.length > shown.length) shown.push(`- …and ${staged.length - shown.length} more`);
+
+    return [
+      `Write one Git commit message for the staged changes in this repository (${this.root}).`,
+      `Current branch: ${branch}.`,
+      `Staged files: ${staged.length}.`,
+      shown.length ? `Staged paths:\n${shown.join("\n")}` : "",
+      "Run `git diff --cached --no-color` to read exactly what is staged. Ignore unstaged and untracked files.",
+      "If the repository's AGENTS.md or CONTRIBUTING.md defines commit conventions, follow them.",
+      "Use Conventional Commits: `type(scope): summary` on the first line, 72 characters or fewer. Add a short body only when it explains the change; wrap it at 72 characters.",
+      "This is a message-only task: do not modify, stage, unstage, commit, amend, branch, rebase, fetch, or push anything, and do not run tests or sync scripts. Do not touch the index or the working tree.",
+      msgPath
+        ? `Write only the final message (no fences, no quotes, no preamble) to this absolute path: ${msgPath}`
+        : "Reply with only the final message.",
+      "If you cannot write the file, reply with the message between <<<COMMIT_MESSAGE and COMMIT_MESSAGE>>>.",
+      "Do not explain or describe the change; produce at most one commit message.",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  /**
+   * Starts the message-only background agent. It shares the clean worker's
+   * model resolution, terminal lifecycle and polling, but stores its record
+   * under a separate key and never writes to the index or working tree. The
+   * visible view applies the returned message to the commit box.
+   *
+   * @param {import("./gpui-kit.js").Context} cx
+   */
+  startCommitMessageAgent(cx, requestedModel = null) {
+    const key = this.messageAgentKey();
+    if (!this.root || this.commitMsgStartingKeys.has(key) || this.commitMessageBusy(key)) return;
+    if (this.busy) return;
+    if (this.stagedCount === 0) {
+      notify({
+        title: "Stage changes first",
+        body: "The AI message is generated from the staged diff.",
+        level: "info",
+      });
+      return;
+    }
+    if (this.treeAgentBusy() || this.treeAgentBusyElsewhere(this.root, this.on)) {
+      notify({
+        title: "AI commit worker is running",
+        body: "Wait for the current tree cleanup to finish before generating a message.",
+        level: "warning",
+      });
+      return;
+    }
+    if (this.messageAgentBusyElsewhere(this.root, this.on)) {
+      notify({
+        title: "Commit message already being generated",
+        body: "Another space is generating a message for this same checkout.",
+        level: "warning",
+      });
+      return;
+    }
+
+    const root = this.root;
+    const on = this.on;
+    const sessionId = this.treeAgentSessionId();
+    const name = this.treeAgentName("commit-msg");
+    const requestToken = this.commitRequestToken;
+
+    this.commitMsgStartingKeys.add(key);
+    this.rememberMessageAgentKey(key);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      let model = null;
+      try {
+        const gitDir = await exec("git", ["rev-parse", "--absolute-git-dir"], { cwd: root, on });
+        const dir = gitDir.code === 0 ? gitDir.stdout.trim() : "";
+        const msgPath = dir ? `${dir}/herdr-commit-message-${sessionId}.txt` : null;
+        const prompt = this.commitMessagePrompt(msgPath);
+
+        const models = await this.loadCleanAgentModels(root, on);
+        if (this.opencodeInstalled === false) {
+          notify({
+            title: "OpenCode CLI not found",
+            body: "Install OpenCode to generate commit messages.",
+            level: "warning",
+          });
+          if (key === this.messageAgentKey()) {
+            this.openCleanAgentModelPicker(
+              cx,
+              "OpenCode CLI is not installed. Install OpenCode to generate a commit message.",
+              null,
+              "commit-message"
+            );
+          }
+          return;
+        }
+        model = this.resolveCleanAgentModel(models, requestedModel);
+        if (!model) {
+          notify({
+            title: "No free AI model is available",
+            body: "Choose an AI commit model to generate a message.",
+            level: "error",
+          });
+          if (key === this.messageAgentKey()) {
+            this.openCleanAgentModelPicker(
+              cx,
+              "No free model is available. Choose one to generate a commit message.",
+              null,
+              "commit-message"
+            );
+          }
+          return;
+        }
+        this.treeAgentModel = model;
+
+        let agent = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            agent = await this.launchTreeAgent({
+              root,
+              on,
+              prompt,
+              name,
+              sessionId,
+              headBefore: null,
+              model,
+            });
+            break;
+          } catch (err) {
+            const failure = err instanceof Error ? err : new Error(String(err));
+            const fallback = cleanAgentVariantFallback(model, { errorMessage: failure.message });
+            if (!fallback || attempt > 0) throw failure;
+            this.rememberCleanModelNoLow(model);
+            model = fallback;
+            this.treeAgentModel = model;
+          }
+        }
+
+        const record = { ...agent, kind: "commit-message", msgPath, model, requestToken };
+        record.toastId = this.showTreeAgentProgressToast(record, model);
+        this.setMessageAgent(record, key);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        notify({
+          title: "Could not generate a commit message",
+          body: msg.length > 600 ? `${msg.slice(0, 600)}…` : msg,
+          level: "error",
+        });
+      } finally {
+        this.commitMsgStartingKeys.delete(key);
+        if (!this.getMessageAgent(key)) this.forgetMessageAgentKey(key);
+        cx.notify();
+      }
+    });
+  }
+
+  /**
    * Starts OpenCode's mini interface in a background Herdr terminal. It picks
    * the best available free model, gets the current branch, dirty paths and
    * in-progress operation in its first message, plus explicit
@@ -8654,6 +9121,14 @@ export default class GitGraph extends View {
     const key = this.treeAgentKey();
     if (!this.root || this.treeAgentStartingKeys.has(key)) return;
     if (this.treeAgentBusy()) return;
+    if (this.commitMessageBusy() || this.messageAgentBusyElsewhere(this.root, this.on)) {
+      notify({
+        title: "Generating a commit message",
+        body: "Wait for the message to finish before cleaning the tree.",
+        level: "warning",
+      });
+      return;
+    }
     if (this.detached) {
       notify({
         title: "Cannot clean a detached HEAD",

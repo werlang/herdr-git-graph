@@ -3022,6 +3022,28 @@ export function parseTreeAgentSession(sessionData) {
   };
 }
 
+/**
+ * Extracts one commit message from an AI reply. The message-only worker writes
+ * its hand-off file itself, so this is a fallback for replies: prefer an
+ * explicit `<<<COMMIT_MESSAGE ... COMMIT_MESSAGE>>>` block, then a single fenced
+ * block, and finally the trimmed text. Surrounding quotes are stripped so a
+ * model that wraps the subject still yields a usable message.
+ *
+ * @param {string | null | undefined} text
+ * @returns {string}
+ */
+export function extractCommitMessage(text) {
+  let value = String(text ?? "").trim();
+  if (!value) return "";
+  const sentinel = value.match(/<<<COMMIT_MESSAGE\s*([\s\S]*?)\s*COMMIT_MESSAGE>>>/);
+  if (sentinel?.[1]?.trim()) value = sentinel[1].trim();
+  else {
+    const fence = value.match(/```(?:[a-zA-Z-]+)?\s*\n([\s\S]*?)```/);
+    if (fence?.[1]?.trim()) value = fence[1].trim();
+  }
+  return value.replace(/^(["'`])([\s\S]*)\1$/, "$2").trim();
+}
+
 /** Official OpenCode CLI install command from https://opencode.ai/docs/ */
 export const OPENCODE_INSTALL_CMD = "curl -fsSL https://opencode.ai/install | bash";
 
