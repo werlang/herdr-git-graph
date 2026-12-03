@@ -101,6 +101,7 @@ import {
   commitBoxState,
   commitArgs,
   hasWorktreeWatchChange,
+  clampDetailsShare,
 } from "../mods/git-graph/git-logic.js";
 
 test("workingTreeState: splits index, worktree, conflicts and intent-to-add", () => {
@@ -2720,4 +2721,13 @@ test("isWipCommit: flags wip snapshot subjects only", () => {
   assert.equal(isWipCommit("wipe cache on logout"), false);
   assert.equal(isWipCommit("feat: wip flag"), false);
   assert.equal(isWipCommit(""), false);
+});
+
+test("clampDetailsShare: keeps the details pane between 5% and 95%", () => {
+  assert.equal(clampDetailsShare(0.3), 0.3);
+  assert.equal(clampDetailsShare(0), 0.05);
+  assert.equal(clampDetailsShare(1), 0.95);
+  assert.equal(clampDetailsShare(Number.NaN), 0.5);
+  assert.equal(clampDetailsShare(Number.POSITIVE_INFINITY), 0.5);
+  assert.equal(clampDetailsShare(/** @type {any} */ ("0.3")), 0.5);
 });

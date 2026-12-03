@@ -13,8 +13,6 @@ import {
   v_virtual_list,
   Scrollbar,
   VirtualListScrollHandle,
-  v_resizable,
-  resizable_panel,
 } from "gpui-base";
 import {
   spaces,
@@ -129,7 +127,30 @@ import {
   commitBoxState,
   commitArgs,
   hasWorktreeWatchChange,
+  clampDetailsShare,
 } from "./git-logic.js";
+
+// The details pane and the commit list above it can each be dragged down to this
+// height, so either one can take nearly the whole split.
+const SPLIT_PANE_MIN = 40;
+const DETAILS_SHARE_KEY = "detailsShare";
+// The split's last measured height, for the panel and for a full tab, kept while the mod
+// is loaded: a view built again when the panel comes back starts from it, so its first
+// frame already has the details pane at its height.
+const lastSplitHeight = { panel: 0, tab: 0 };
+const splitPlace = () => (props()?.panel ? "panel" : "tab");
+// The divider between the commit list and the details pane: what it takes to grab it.
+const SPLIT_HANDLE = 6;
+
+/** The details pane's share of the split from the mod's localStorage; half when unset. */
+function readDetailsShare() {
+  try {
+    const saved = localStorage.getItem(DETAILS_SHARE_KEY);
+    return clampDetailsShare(saved == null ? 0.5 : Number(saved));
+  } catch {
+    return 0.5;
+  }
+}
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const NON_INTERACTIVE = ["-c", "core.editor=true", "-c", "core.pager=cat"];
@@ -497,6 +518,12 @@ export default class GitGraph extends View {
     this.rootBounds = null;
     this.width = 0;
     this.height = 0;
+    // Height of the commit list + details split, measured, and the details pane's share
+    // of it: half to start, then whatever the last drag left, kept in the mod's own
+    // localStorage so it outlives a restart.
+    this.splitHeight = lastSplitHeight[splitPlace()];
+    this.detailsShare = readDetailsShare();
+    this.splitDrag = null;
     this.manualRoot = null;
     // Machine that owns `manualRoot`. A folder picked locally runs git here,
     // while a clone keeps the machine the graph resolved.
@@ -1368,6 +1395,55 @@ export default class GitGraph extends View {
       this.height = h;
       cx.notify();
     }
+  }
+
+  /** Records the commit list + details split's height, for the details pane's opening size. */
+  updateSplitHeight(size, cx) {
+    const zoom = Number(settings()?.zoom) || 1;
+    const h = size && typeof size.height === "number" ? Math.round(size.height / zoom) : 0;
+    if (h > 0) lastSplitHeight[splitPlace()] = h;
+    if (h !== this.splitHeight) {
+      this.splitHeight = h;
+      cx.notify();
+    }
+  }
+
+  /** The details pane's height: its share of the split, leaving both panes their minimum. */
+  detailsHeight() {
+    const room = this.splitHeight - SPLIT_HANDLE;
+    if (room <= 0) return 0;
+    const min = Math.min(SPLIT_PANE_MIN, Math.floor(room / 2));
+    return Math.round(Math.min(room - min, Math.max(min, room * this.detailsShare)));
+  }
+
+  /** A press on the divider: the drag follows the pointer from here. */
+  startSplitDrag(e, cx) {
+    cx.stop_propagation();
+    this.splitDrag = { y: e.position.y, share: this.detailsShare };
+    cx.notify();
+  }
+
+  /** The pointer moving over the split while the divider is held: up gives the details pane more. */
+  dragSplit(e, cx) {
+    const drag = this.splitDrag;
+    const room = this.splitHeight - SPLIT_HANDLE;
+    if (!drag || !(room > 0)) return;
+    const zoom = Number(settings()?.zoom) || 1;
+    const share = clampDetailsShare(drag.share - (e.position.y - drag.y) / zoom / room);
+    if (share !== this.detailsShare) {
+      this.detailsShare = share;
+      cx.notify();
+    }
+  }
+
+  /** The divider let go (or the pointer left the split): the share is kept for next time. */
+  endSplitDrag(cx) {
+    if (!this.splitDrag) return;
+    this.splitDrag = null;
+    try {
+      localStorage.setItem(DETAILS_SHARE_KEY, String(this.detailsShare));
+    } catch {}
+    if (cx) cx.notify();
   }
 
   /** Tracks the window-relative origin and bounds of the mod view. */
@@ -11482,23 +11558,52 @@ export default class GitGraph extends View {
           .when(!isCompact, (e) => e.child(div().w(130).flex_none().truncate().child("Author")))
           .when(!isCompact, (e) => e.child(div().w(70).flex_none().text_center().child("Commit")))
       )
-      // Commit list + resizable details pane. The native group owns the drag
-      // handle, so the bottom pane keeps its size across repaints.
-      .when(Boolean(this.selectedCommit), (e) =>
-        e.child(
-          v_resizable("git-graph-split")
-            .flex_1()
-            .min_h(0)
-            .child(resizable_panel().child(this.renderCommitArea(t, isCompact, cx)))
-            .child(
-              resizable_panel()
-                .size(isCompact ? 340 : 300)
-                .size_range(140, 700)
-                .child(this.renderDetailsPanel(t, isCompact, cx))
-            )
-        )
+      // Commit list + details pane, split by a divider drawn here rather than Herdr's
+      // resizable group: that group lays out its first frame half and half whenever it
+      // is built again (the panel coming back from Files), then jumps to the size it
+      // keeps. Here the details pane has its height from the first frame. The box is
+      // always there, so its height is known before a commit is selected.
+      .child(
+        v_flex()
+          .id("git-graph-split-box")
+          .flex_1()
+          .min_h(0)
+          .on_size_change((size, cx) => this.updateSplitHeight(size, cx))
+          .on_mouse_move((e, cx) => this.dragSplit(e, cx))
+          .on_mouse_up("left", (_e, cx) => this.endSplitDrag(cx))
+          .on_hover((hovered, cx) => {
+            if (!hovered) this.endSplitDrag(cx);
+          })
+          .when(Boolean(this.selectedCommit) && this.splitHeight > 0, (e) =>
+            e
+              .child(v_flex().flex_1().min_h(0).child(this.renderCommitArea(t, isCompact, cx)))
+              .child(
+                div()
+                  .id("git-graph-split-handle")
+                  .h(SPLIT_HANDLE)
+                  .w_full()
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .cursor_row_resize()
+                  .on_mouse_down("left", (ev, cx) => this.startSplitDrag(ev, cx))
+                  .child(
+                    div()
+                      .h(1)
+                      .w_full()
+                      .bg(color(this.splitDrag ? t.accent : t.border))
+                  )
+              )
+              .child(
+                v_flex()
+                  .h(this.detailsHeight())
+                  .flex_none()
+                  .min_h(0)
+                  .child(this.renderDetailsPanel(t, isCompact, cx))
+              )
+          )
+          .when(!this.selectedCommit || this.splitHeight === 0, (e) => e.child(this.renderCommitArea(t, isCompact, cx)))
       )
-      .when(!this.selectedCommit, (e) => e.child(this.renderCommitArea(t, isCompact, cx)))
       // Overlays painted last in painter's algorithm order (no invalid z_index)
       .when(this.branchDropdownOpen, (e) => e.child(this.renderBranchDropdown(t, cx)))
       .when(Boolean(this.contextMenu), (e) => e.child(this.renderContextMenu(t, cx)))

@@ -3765,3 +3765,15 @@ export function hasWorktreeWatchChange(root, paths) {
     return !path.split("/").includes(".git");
   });
 }
+
+/**
+ * The details pane's share of the commit list + details split, kept between 5% and
+ * 95% so neither pane disappears; anything that isn't a finite number gives half.
+ *
+ * @param {number} share
+ * @returns {number}
+ */
+export function clampDetailsShare(share) {
+  if (typeof share !== "number" || !Number.isFinite(share)) return 0.5;
+  return Math.min(0.95, Math.max(0.05, share));
+}
