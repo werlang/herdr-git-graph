@@ -26,6 +26,7 @@ The script copies `mods/git-graph` to `~/.config/herdr-app/mods/git-graph` and r
   - A focused mod pane with no cwd (a diff tab, for example) keeps the repository that same space resolved last (`rootBySpace`), so switching to a diff tab never retargets the graph. The file editor is excluded from that shortcut so its active file still selects the repository. Roots are keyed by space, so one space's target never leaks into another.
   - A focus left behind in the previous space (when the selected space has no pane) is ignored, so the panel never reads another space's folder.
   - The resolved location is checked every 100 ms (in memory only): switching spaces reloads the panel at once instead of waiting for the 10 s refresh.
+  - A space switch can start a new Git scan while a previous one is pending. Superseded results are ignored. A scan that takes 30 s releases the loading state so polling or a manual refresh can retry.
   - Opening the Changes tab or panel (transitioning from hidden or another panel tab to visible) triggers an immediate automatic refresh so git status is fresh on reveal.
   - `space.folder` is only a fallback, because Herdr sets it when the space is created and never updates it.
 - **Worktree-Only Watch Filtering**:

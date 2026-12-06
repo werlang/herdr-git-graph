@@ -160,6 +160,7 @@ function readDetailsClosed() {
   return shared(DETAILS_CLOSED_KEY) === true;
 }
 
+const GRAPH_LOAD_TIMEOUT_MS = 30000;
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const NON_INTERACTIVE = ["-c", "core.editor=true", "-c", "core.pager=cat"];
 // Remote operations may need the network: never wait for a terminal credential
@@ -509,6 +510,7 @@ export default class GitGraph extends View {
 
     this.maxLane = 0;
     this.loading = false;
+    this.graphLoad = null;
     this.pendingRefresh = false;
     this.pendingRemoteTags = false;
     this.busy = false;
@@ -680,7 +682,9 @@ export default class GitGraph extends View {
     });
 
     this.wasVisible = this.isViewVisible();
-    this.refresh(cx);
+    cx.timer.after(1, (cx) => {
+      if (this.context === null) this.refresh(cx);
+    });
     // Hidden copies (other tabs or spaces) skip the git sweep: the visibility
     // watcher below refreshes them as soon as they are shown again.
     cx.timer.every(10000, (cx) => {
@@ -694,7 +698,10 @@ export default class GitGraph extends View {
       const justOpened = visible && !this.wasVisible;
       this.wasVisible = visible;
       if (justOpened || this.getKey() !== this.context) {
-        if (!this.loading) this.refresh(cx);
+        this.refresh(cx);
+      } else if (this.graphLoad && Date.now() >= this.graphLoad.deadline) {
+        this.error = "Git graph refresh timed out. Press r to retry.";
+        this.finishGraphLoad(this.graphLoad, cx);
       }
       this.syncTreeAgentPeek(cx);
     });
@@ -708,6 +715,7 @@ export default class GitGraph extends View {
   async close(_cx) {
     this.watched = null;
     this.watchToken = null;
+    this.graphLoad = null;
     // A diff tab never owns the AI worker's toast.
     if (this.diffMode) return;
     // A closed graph tab must not leave a 12-hour progress toast behind.
@@ -1959,56 +1967,84 @@ export default class GitGraph extends View {
     }
   }
 
+  /** Starts a bounded read. A late result from an abandoned load cannot update the view. */
+  runGraphLoad(cx, context, read) {
+    const load = { context, deadline: Date.now() + GRAPH_LOAD_TIMEOUT_MS };
+    const isCurrent = () => this.graphLoad === load && this.getKey() === context;
+    const reportError = (err) => {
+      if (isCurrent()) this.error = err instanceof Error ? err.message : String(err);
+    };
+    this.graphLoad = load;
+    this.loading = true;
+    try {
+      cx.spawn(async (cx) => {
+        try {
+          cx.notify();
+          await read(cx, isCurrent);
+        } catch (err) {
+          reportError(err);
+        } finally {
+          this.finishGraphLoad(load, cx);
+        }
+      });
+    } catch (err) {
+      reportError(err);
+      this.finishGraphLoad(load, cx);
+    }
+  }
+
+  /** Only the current load can release the spinner and run a queued refresh. */
+  finishGraphLoad(load, cx) {
+    if (this.graphLoad !== load) return;
+    this.graphLoad = null;
+    this.loading = false;
+    if (this.pendingRefresh) {
+      this.pendingRefresh = false;
+      const remoteTags = this.pendingRemoteTags;
+      this.pendingRemoteTags = false;
+      this.refresh(cx, { remoteTags });
+    } else {
+      cx.notify();
+    }
+  }
+
+  /** Reloads just the commit list when changing the branch filter or page. */
   loadBranchCommits(cx) {
+    const context = this.getKey();
+    if (context !== this.context) {
+      this.refresh(cx);
+      return;
+    }
     if (this.loading) {
       this.pendingRefresh = true;
       return;
     }
     const root = this.root;
     const on = this.on;
-    const context = this.getKey();
     if (!root) return;
 
-    this.loading = true;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-        const args = logArgs(this.branchFilter, this.commitLimit);
-        const logRes = await git(args);
-        if (this.getKey() !== context) return;
+    this.runGraphLoad(cx, context, async (cx, isCurrent) => {
+      const logRes = await exec("git", [...READ, ...logArgs(this.branchFilter, this.commitLimit)], { cwd: root, on });
+      if (!isCurrent()) return;
 
-        let commits = [];
-        let logError = null;
-        if (logRes.code === 0) {
-          commits = parseCommitLog(logRes.stdout);
-        } else {
-          logError = logRes.stderr?.trim() || `git log failed with code ${logRes.code}`;
-        }
-
-        this.commits = commits;
-        this.error = logError;
-        this.applyFilter();
-        this.maintainSelection(cx);
-      } catch (err) {
-        if (this.getKey() === context || this.context === context) {
-          this.error = err instanceof Error ? err.message : String(err);
-        }
-      } finally {
-        this.loading = false;
-        if (this.pendingRefresh) {
-          this.pendingRefresh = false;
-          const remoteTags = this.pendingRemoteTags;
-          this.pendingRemoteTags = false;
-          this.refresh(cx, { remoteTags });
-        } else {
-          cx.notify();
-        }
-      }
+      this.commits = logRes.code === 0 ? parseCommitLog(logRes.stdout) : [];
+      this.error = logRes.code === 0 ? null : logRes.stderr?.trim() || `git log failed with code ${logRes.code}`;
+      this.applyFilter();
+      this.maintainSelection(cx);
     });
   }
 
+  /** Refreshes the repository in view, even if an earlier space still has a read pending. */
   refresh(cx, options = {}) {
+    const { cwd, on } = this.getLocation();
+    const context = this.getKey();
+    if (context !== this.context || (this.graphLoad && this.graphLoad.context !== context)) {
+      this.graphLoad = null;
+      this.loading = false;
+      this.pendingRefresh = false;
+      this.pendingRemoteTags = false;
+      this.context = context;
+    }
     if (this.loading) {
       if (options.manual || options.remoteTags) {
         this.pendingRefresh = true;
@@ -2016,20 +2052,17 @@ export default class GitGraph extends View {
       }
       return;
     }
-    const { cwd, on } = this.getLocation();
-    const context = this.getKey();
-
-    if (context !== this.context) {
-      this.context = context;
+    if (!cwd) {
+      cx.notify();
+      return;
     }
-    if (!cwd) return;
 
-    this.loading = true;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
+    this.runGraphLoad(
+      cx,
+      context,
+      async (cx, isCurrent) => {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-        if (this.getKey() !== context) return;
+        if (!isCurrent()) return;
         if (top.code !== 0) {
           this.root = null;
           this.noRepository = true;
@@ -2064,7 +2097,6 @@ export default class GitGraph extends View {
         this.noRepository = false;
         if (this.root && root !== this.root) {
           // Switched to a DIFFERENT repository!
-          this.root = root;
           this.commits = [];
           this.filteredCommits = [];
           this.workingTreeEntries = [];
@@ -2123,7 +2155,7 @@ export default class GitGraph extends View {
           git(["worktree", "list", "--porcelain"]),
           git(["ls-files", "--stage", "-z"]),
         ]);
-        if (this.getKey() !== context) return;
+        if (!isCurrent()) return;
 
         const branchName = branchRes.code === 0 ? branchRes.stdout.trim() : "";
         let currentBranch = branchName;
@@ -2150,7 +2182,7 @@ export default class GitGraph extends View {
             secondary.push(git(["rev-parse", "--short", "HEAD"]));
           }
           const [upstreamRes, headDiffRes, cachedRes, worktreeRes, shortHeadRes] = await Promise.all(secondary);
-          if (this.getKey() !== context) return;
+          if (!isCurrent()) return;
 
           if (!currentBranch) {
             currentBranch = shortHeadRes?.code === 0 ? shortHeadRes.stdout.trim() : "HEAD";
@@ -2162,6 +2194,7 @@ export default class GitGraph extends View {
           if (upstreamRes.code === 0 && upstreamRes.stdout.trim()) {
             upstream = upstreamRes.stdout.trim();
             const countsRes = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
+            if (!isCurrent()) return;
             if (countsRes.code === 0 && countsRes.stdout.trim()) {
               const [a, b] = countsRes.stdout.trim().split(/\s+/);
               ahead = Number(a) || 0;
@@ -2174,7 +2207,7 @@ export default class GitGraph extends View {
             git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
             git(["diff", "--numstat", "-z", "--no-renames"]),
           ]);
-          if (this.getKey() !== context) return;
+          if (!isCurrent()) return;
           [stagedRes, unstagedRes] = diffResults;
         }
 
@@ -2286,6 +2319,7 @@ export default class GitGraph extends View {
           const freshPaths = wtFiles.filter((f) => f.fresh && isDiffable(f.path)).map((f) => f.path);
           if (freshPaths.length) {
             const wcRes = await exec("wc", ["-l", "--", ...freshPaths], { cwd: root, on });
+            if (!isCurrent()) return;
             if (wcRes.code === 0 && wcRes.stdout) {
               const counts = {};
               for (const line of wcRes.stdout.split("\n")) {
@@ -2429,22 +2463,8 @@ export default class GitGraph extends View {
         }
 
         this.watch(root, cx);
-      } catch (err) {
-        if (this.getKey() === context || this.context === context) {
-          this.error = err instanceof Error ? err.message : String(err);
-        }
-      } finally {
-        this.loading = false;
-        if (this.pendingRefresh) {
-          this.pendingRefresh = false;
-          const remoteTags = this.pendingRemoteTags;
-          this.pendingRemoteTags = false;
-          this.refresh(cx, { remoteTags });
-        } else {
-          cx.notify();
-        }
       }
-    });
+    );
   }
 
   /** Human label for a remote action. */
