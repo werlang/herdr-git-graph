@@ -85,6 +85,7 @@ import {
   cleanModelLabel,
   modelBaseId,
   cleanAgentVariantFallback,
+  isCleanAgentLimitError,
   resolveCleanAgentModelLogic,
   filterVisibleCleanModels,
   findLargeCommit,
@@ -585,6 +586,7 @@ export default class GitGraph extends View {
     this.commitMsgChecks = new Map(); // checkout key -> { sessionId, at, inFlight }
     this.cleanModelsCache = null; // { at, root, on, models } from `opencode models`
     this.cleanModelNoLow = new Set(); // model ids whose low variant this session rejected
+    this.cleanModelExhausted = new Set(); // model ids this session's worker hit a usage limit on
     this.opencodeInstalled = props()?.noOpencode ? false : null; // boolean | null when unknown
 
     if (props()?.openModelPicker) {
@@ -7683,9 +7685,19 @@ export default class GitGraph extends View {
     });
   }
 
-  /** The model the next run will use (explicit choice, else the free default). */
+  /**
+   * The model the next run will use (explicit choice, else the free default).
+   * A model this session already exhausted its usage limit on is skipped so
+   * the label never advertises a run that would fail at the first prompt;
+   * the first non-exhausted preference stands in (the catalog is not read
+   * here, so this is still only an approximation of the resolved model).
+   */
   cleanAgentModelLabel() {
-    return this.treeAgentModel || shared(CLEAN_AGENT_MODEL_KEY) || CLEAN_AGENT_MODEL;
+    const candidate = this.treeAgentModel || shared(CLEAN_AGENT_MODEL_KEY) || CLEAN_AGENT_MODEL;
+    if (!this.cleanModelExhausted.has(modelBaseId(candidate))) return candidate;
+    return (
+      CLEAN_AGENT_MODEL_PREFERENCE.find((id) => !this.cleanModelExhausted.has(modelBaseId(id))) || CLEAN_AGENT_MODEL
+    );
   }
 
   /**
@@ -7846,7 +7858,9 @@ export default class GitGraph extends View {
    *
    * Low reasoning is enforced on the result. A model whose low variant failed
    * earlier in this session runs with its default variant instead, so every
-   * later start skips the rejected variant.
+   * later start skips the rejected variant. A model whose usage limit this
+   * session's worker already hit is skipped by every non-explicit tier, so
+   * neither the toolbar nor the recovery picker re-offers it by default.
    */
   resolveCleanAgentModel(models, override = null) {
     const saved = this.treeAgentModel || shared(CLEAN_AGENT_MODEL_KEY);
@@ -7854,6 +7868,7 @@ export default class GitGraph extends View {
       override,
       saved,
       preferences: CLEAN_AGENT_MODEL_PREFERENCE,
+      exclude: [...this.cleanModelExhausted],
     });
     return resolved && this.cleanModelNoLow.has(modelBaseId(resolved)) ? modelBaseId(resolved) : resolved;
   }
@@ -7862,6 +7877,12 @@ export default class GitGraph extends View {
   rememberCleanModelNoLow(model) {
     const base = modelBaseId(model);
     if (base) this.cleanModelNoLow.add(base);
+  }
+
+  /** Remembers that a model exhausted its usage limit, for this session only. */
+  rememberCleanModelExhausted(model) {
+    const base = modelBaseId(model);
+    if (base) this.cleanModelExhausted.add(base);
   }
 
   /** Models from the selected provider tab, or everything on the All tab. */
@@ -8184,7 +8205,12 @@ export default class GitGraph extends View {
       if (this.modalDialog !== dialog) return;
       dialog.opencodeInstalled = Boolean(this.opencodeInstalled);
       dialog.models = models;
-      const activeModel = this.resolveCleanAgentModel(models, currentModel);
+      // No override here: the saved model must go through the normal tiers
+      // so a model this session already exhausted (`cleanModelExhausted`)
+      // is skipped instead of being re-preselected as the retry. Passing
+      // `currentModel` as the override would always win and recreate the
+      // limit loop the recovery picker is meant to break.
+      const activeModel = this.resolveCleanAgentModel(models);
       dialog.activeModel = activeModel;
       const visible = this.cleanVisibleModels(dialog);
       const activeBase = String(activeModel || "").split("#")[0];
@@ -8595,10 +8621,8 @@ export default class GitGraph extends View {
                 },
                 key
               );
-              const isLimit =
-                err.errorType === "provider.free-limit" ||
-                err.errorType === "provider.rate-limit" ||
-                /limit|quota|rate\s*limit|429/i.test(detail || "");
+              const isLimit = isCleanAgentLimitError({ ...err, errorMessage: detail });
+              if (isLimit) this.rememberCleanModelExhausted(agent.model);
               notify({
                 title: isLimit ? "AI usage limit reached" : "AI commit worker stopped",
                 body: `${this.treeAgentWhere(agent)} · ${detail.slice(0, 300)} · Open its Git Graph to retry.`,
@@ -8743,6 +8767,9 @@ export default class GitGraph extends View {
             (!live
               ? "The worker terminal exited before producing a message."
               : "The model finished without writing a commit message.");
+          // Same session skip as the clean worker: a limit-exhausted model
+          // should not be resolved again for the next message request.
+          if (isCleanAgentLimitError(sessionInfo.error || detail)) this.rememberCleanModelExhausted(claimed.model);
           notify({
             title: "Could not generate a commit message",
             body: `${this.treeAgentWhere(agent)} · ${detail.slice(0, 300)}`,
@@ -8801,10 +8828,11 @@ export default class GitGraph extends View {
       errorMessage = sessionInfo.error?.errorMessage;
       errorType = sessionInfo.error?.errorType;
     }
-    const isLimit =
-      errorType === "provider.free-limit" ||
-      errorType === "provider.rate-limit" ||
-      /limit|quota|rate\s*limit|429/i.test(errorMessage || "");
+    const isLimit = isCleanAgentLimitError({ errorMessage, errorType });
+    // A limit failure must not leave the failed model preselected in the
+    // recovery picker (or resolved again by the toolbar): remember it before
+    // opening the picker so resolution falls through to the next model.
+    if (isLimit) this.rememberCleanModelExhausted(agent.model);
     const title = isLimit ? "AI usage limit reached" : "AI commit worker stopped";
     const detail = errorMessage
       ? errorMessage
@@ -9117,6 +9145,7 @@ export default class GitGraph extends View {
         this.setMessageAgent(record, key);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (isCleanAgentLimitError(msg)) this.rememberCleanModelExhausted(model);
         notify({
           title: "Could not generate a commit message",
           body: msg.length > 600 ? `${msg.slice(0, 600)}…` : msg,
@@ -9229,6 +9258,7 @@ export default class GitGraph extends View {
         // default variant instead of sending the person to the picker.
         fallback = cleanAgentVariantFallback(model, { errorMessage: msg });
         if (!fallback) {
+          if (isCleanAgentLimitError(msg)) this.rememberCleanModelExhausted(model);
           notify({
             title: "Could not start the AI commit worker",
             body: msg.length > 600 ? `${msg.slice(0, 600)}…` : msg,
@@ -9345,6 +9375,7 @@ export default class GitGraph extends View {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (isCleanAgentLimitError(msg)) this.rememberCleanModelExhausted(model);
         notify({
           title: "Could not start the AI commit worker",
           body: msg.length > 600 ? `${msg.slice(0, 600)}…` : msg,

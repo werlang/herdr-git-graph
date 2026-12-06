@@ -53,6 +53,7 @@ import {
   modelBaseId,
   withLowReasoning,
   cleanAgentVariantFallback,
+  isCleanAgentLimitError,
   resolveCleanAgentModelLogic,
   filterVisibleCleanModels,
   parseCommitStats,
@@ -1258,6 +1259,82 @@ test("resolveCleanAgentModelLogic: honors saved model even if paid and enforces 
   // With no preference match, the first free model still gets low reasoning
   const free = resolveCleanAgentModelLogic(models, { preferences: ["other/gone#low"] });
   assert.equal(free, "opencode/deepseek-v4.1-flash-free#low");
+});
+
+test("resolveCleanAgentModelLogic: excludes a limit-exhausted saved model and falls through to preferences", () => {
+  const models = [
+    { id: "opencode/tinsel-alpha-free", free: true },
+    { id: "opencode/deepseek-v4.1-flash-free", free: true },
+    { id: "opencode/glm-5.3-flash-free", free: true },
+  ];
+  const preferences = ["opencode/deepseek-v4.1-flash-free#low", "opencode/glm-5.3-flash-free#low"];
+
+  // The regression from the screenshot: Tinsel Alpha Free was saved, hit its
+  // free usage limit, and the recovery picker re-resolved it as the retry.
+  // With it excluded, resolution must move on to the first preference.
+  assert.equal(
+    resolveCleanAgentModelLogic(models, {
+      saved: "opencode/tinsel-alpha-free",
+      preferences,
+      exclude: ["opencode/tinsel-alpha-free"],
+    }),
+    "opencode/deepseek-v4.1-flash-free#low"
+  );
+
+  // Variant suffixes on either side still match on the base id.
+  assert.equal(
+    resolveCleanAgentModelLogic(models, {
+      saved: "opencode/tinsel-alpha-free#low",
+      preferences,
+      exclude: ["opencode/tinsel-alpha-free#low"],
+    }),
+    "opencode/deepseek-v4.1-flash-free#low"
+  );
+
+  // An exhausted preference is skipped for the next one.
+  assert.equal(
+    resolveCleanAgentModelLogic(models, {
+      preferences,
+      exclude: ["opencode/deepseek-v4.1-flash-free"],
+    }),
+    "opencode/glm-5.3-flash-free#low"
+  );
+
+  // With every preference excluded, the first non-excluded free model wins.
+  assert.equal(
+    resolveCleanAgentModelLogic(models, {
+      preferences,
+      exclude: ["opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free"],
+    }),
+    "opencode/tinsel-alpha-free#low"
+  );
+
+  // An explicit override is a deliberate re-pick and is never excluded.
+  assert.equal(
+    resolveCleanAgentModelLogic(models, {
+      override: "opencode/tinsel-alpha-free",
+      saved: "opencode/deepseek-v4.1-flash-free",
+      preferences,
+      exclude: ["opencode/tinsel-alpha-free"],
+    }),
+    "opencode/tinsel-alpha-free#low"
+  );
+});
+
+test("isCleanAgentLimitError: detects free/rate limits by type and by message", () => {
+  assert.equal(isCleanAgentLimitError({ errorType: "provider.free-limit" }), true);
+  assert.equal(isCleanAgentLimitError({ errorType: "provider.rate-limit", errorMessage: "slow down" }), true);
+  assert.equal(isCleanAgentLimitError({ errorMessage: "Free usage limit reached." }), true);
+  assert.equal(isCleanAgentLimitError({ errorMessage: "Request failed with 429" }), true);
+  assert.equal(isCleanAgentLimitError("quota exhausted"), true);
+
+  assert.equal(isCleanAgentLimitError(null), false);
+  assert.equal(isCleanAgentLimitError({}), false);
+  assert.equal(
+    isCleanAgentLimitError({ errorType: "provider.no-route", errorMessage: "Model unavailable: opencode/x" }),
+    false
+  );
+  assert.equal(isCleanAgentLimitError({ errorMessage: "The worker terminal exited before commits were completed." }), false);
 });
 
 test("modelBaseId and withLowReasoning: strip or enforce the reasoning variant", () => {

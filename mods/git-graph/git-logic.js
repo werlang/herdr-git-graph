@@ -2812,20 +2812,51 @@ export function cleanModelLabel(id) {
  * the caller or the catalog used, so the background worker never burns a
  * higher reasoning budget by accident.
  *
+ * Models in `exclude` (base ids, variant suffixes are stripped) are skipped
+ * by tiers 2-4: these are models that already failed this session with a
+ * usage limit, so silently retrying the saved choice would loop straight
+ * back into the same limit. An explicit override is never excluded — the
+ * person may deliberately re-pick such a model, e.g. after the limit reset.
+ *
  * @param {Array<any>} models
- * @param {{ override?: string | null, saved?: string | null, preferences?: string[] }} [options]
+ * @param {{ override?: string | null, saved?: string | null, preferences?: string[], exclude?: string[] }} [options]
  * @returns {string | null}
  */
-export function resolveCleanAgentModelLogic(models, { override = null, saved = null, preferences = [] } = {}) {
+export function resolveCleanAgentModelLogic(
+  models,
+  { override = null, saved = null, preferences = [], exclude = [] } = {}
+) {
   const list = Array.isArray(models) ? models : [];
+  const excluded = new Set((Array.isArray(exclude) ? exclude : []).map((id) => modelBaseId(id)).filter(Boolean));
   const has = (id) => Boolean(id) && list.some((m) => (m.id || m) === modelBaseId(id));
+  const usable = (id) => has(id) && !excluded.has(modelBaseId(id));
   if (override && has(override)) return withLowReasoning(override);
-  if (saved && has(saved)) return withLowReasoning(saved);
+  if (saved && usable(saved)) return withLowReasoning(saved);
   for (const candidate of preferences) {
-    if (has(candidate)) return withLowReasoning(candidate);
+    if (usable(candidate)) return withLowReasoning(candidate);
   }
-  const free = list.find((m) => m?.free);
+  const free = list.find((m) => m?.free && !excluded.has(modelBaseId(m.id)));
   return free ? withLowReasoning(free.id) : null;
+}
+
+/**
+ * True when a worker failure is a usage/rate limit rather than a model or
+ * terminal problem. OpenCode reports free-plan exhaustion and rate limits
+ * with dedicated error types; the message check covers the same failures
+ * surfaced only as text (e.g. `429`). Accepts an error object or a message.
+ *
+ * @param {{ errorMessage?: string, errorType?: string } | string | null} [error]
+ * @returns {boolean}
+ */
+export function isCleanAgentLimitError(error = null) {
+  if (!error) return false;
+  const message = typeof error === "string" ? error : String(error.errorMessage || "");
+  const type = typeof error === "string" ? "" : String(error.errorType || "");
+  return (
+    type === "provider.free-limit" ||
+    type === "provider.rate-limit" ||
+    /limit|quota|rate\s*limit|429/i.test(message)
+  );
 }
 
 /**
