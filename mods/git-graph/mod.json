@@ -1,6 +1,6 @@
 {
   "name": "git-graph",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "title": "Git Graph",
   "description": "Git graph with branch lanes, commit history, staging and committing, stash rows, and diff tabs",
   "place": "none",
