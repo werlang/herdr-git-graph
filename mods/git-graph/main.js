@@ -8225,9 +8225,32 @@ export default class GitGraph extends View {
     });
   }
 
-  /** A session id the mini UI creates, so we can follow its busy state. */
+  /** Fallback session id used only if `opencode api POST /api/session` fails. */
   treeAgentSessionId() {
     return `ses_gitgraph${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  /**
+   * Creates an OpenCode session through the API so OpenCode mints a genuine
+   * session id. OpenCode's free-tier backend rejects synthetic `--session` ids
+   * with `provider.free-limit` ("Free usage limit reached"), so pre-creating
+   * the session lets free models work the same way as interactive `opencode`.
+   *
+   * @param {string} root
+   * @param {string | null} on
+   * @returns {Promise<string>}
+   */
+  async createTreeAgentSession(root, on) {
+    try {
+      const body = root ? JSON.stringify({ location: { directory: root } }) : "{}";
+      const r = await exec("opencode", ["api", "POST", "/api/session", "-d", body], { cwd: root, on });
+      if (r.code === 0) {
+        const payload = JSON.parse(r.stdout);
+        const id = payload?.data?.id ?? payload?.id;
+        if (typeof id === "string" && id.trim()) return id.trim();
+      }
+    } catch {}
+    return this.treeAgentSessionId();
   }
 
   /** The spinner GIF that contrasts with the current theme's toast background. */
@@ -9065,7 +9088,6 @@ export default class GitGraph extends View {
 
     const root = this.root;
     const on = this.on;
-    const sessionId = this.treeAgentSessionId();
     const name = this.treeAgentName("commit-msg");
     const requestToken = this.commitRequestToken;
 
@@ -9076,11 +9098,6 @@ export default class GitGraph extends View {
     cx.spawn(async (cx) => {
       let model = null;
       try {
-        const gitDir = await exec("git", ["rev-parse", "--absolute-git-dir"], { cwd: root, on });
-        const dir = gitDir.code === 0 ? gitDir.stdout.trim() : "";
-        const msgPath = dir ? `${dir}/herdr-commit-message-${sessionId}.txt` : null;
-        const prompt = this.commitMessagePrompt(msgPath);
-
         const models = await this.loadCleanAgentModels(root, on);
         if (this.opencodeInstalled === false) {
           notify({
@@ -9098,6 +9115,11 @@ export default class GitGraph extends View {
           }
           return;
         }
+        const sessionId = await this.createTreeAgentSession(root, on);
+        const gitDir = await exec("git", ["rev-parse", "--absolute-git-dir"], { cwd: root, on });
+        const dir = gitDir.code === 0 ? gitDir.stdout.trim() : "";
+        const msgPath = dir ? `${dir}/herdr-commit-message-${sessionId}.txt` : null;
+        const prompt = this.commitMessagePrompt(msgPath);
         model = this.resolveCleanAgentModel(models, requestedModel);
         if (!model) {
           notify({
@@ -9203,7 +9225,6 @@ export default class GitGraph extends View {
     const on = this.on;
     const prompt = this.treeCleanupPrompt();
     const name = this.treeAgentName();
-    const sessionId = this.treeAgentSessionId();
 
     this.treeAgentStartingKeys.add(key);
     this.rememberTreeAgentKey(key);
@@ -9249,6 +9270,7 @@ export default class GitGraph extends View {
         }
         this.treeAgentModel = model;
 
+        const sessionId = await this.createTreeAgentSession(root, on);
         const agent = await this.launchTreeAgent({ root, on, prompt, name, sessionId, headBefore, model });
         agent.toastId = this.showTreeAgentProgressToast(agent, model);
         this.setTreeAgent(agent, key);
@@ -9357,12 +9379,13 @@ export default class GitGraph extends View {
 
     cx.spawn(async (cx) => {
       try {
+        const sessionId = await this.createTreeAgentSession(failed.root, failed.on);
         const agent = await this.launchTreeAgent({
           root: failed.root,
           on: failed.on,
           prompt: failed.prompt,
           name: this.treeAgentName(),
-          sessionId: this.treeAgentSessionId(),
+          sessionId,
           headBefore: failed.headBefore,
           model,
         });
