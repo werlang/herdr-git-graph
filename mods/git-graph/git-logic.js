@@ -9,6 +9,9 @@
  *
  * @param {string | null | undefined} currentRoot
  * @param {string | null | undefined} cwd
+ * @param {string[]} [checkoutPaths] Known checkout roots; a cwd inside a
+ *   checkout nested in `currentRoot` is kept as-is instead of collapsing to
+ *   `currentRoot` (see {@link isNestedCheckoutPath}).
  * @returns {string | null}
  */
 function normalizePathAlias(p) {
@@ -17,9 +20,57 @@ function normalizePathAlias(p) {
   return s.replace(/\/Documents\/Workspaces(?=\/|$)/, "/workspaces");
 }
 
-export function computeEffectiveRoot(currentRoot, cwd) {
+/**
+ * Finds the deepest known checkout that contains `path` (equal to it or under
+ * it), or null when no known checkout does. The deepest wins so a checkout
+ * nested inside another checkout resolves to the inner one, and a sibling
+ * that only shares a name prefix (`wt2` for `wt`) never matches.
+ *
+ * @param {string | null | undefined} path
+ * @param {string[]} [checkoutPaths] Checkout roots from `git worktree list`.
+ * @returns {string | null} Normalised containing checkout path.
+ */
+export function checkoutContainingPath(path, checkoutPaths = []) {
+  const target = normalizePathAlias(path);
+  if (!target) return null;
+  let deepest = null;
+  for (const checkoutPath of checkoutPaths ?? []) {
+    const dir = normalizePathAlias(checkoutPath);
+    if (!dir) continue;
+    if (target === dir || target.startsWith(dir + "/")) {
+      if (!deepest || dir.length > deepest.length) deepest = dir;
+    }
+  }
+  return deepest;
+}
+
+/**
+ * Whether `path` sits in a linked checkout nested strictly inside
+ * `parentRoot` — for example a terminal in `<repo>/.worktrees/<slug>` while
+ * the graph is anchored on `<repo>`. Such a path is a different checkout of
+ * the same project, not an ordinary subdirectory of the parent, so location
+ * resolution must not collapse it to the parent root. Without known
+ * checkout paths (before the first `git worktree list`) this stays false
+ * and the caller keeps its previous behaviour until the list arrives.
+ *
+ * @param {string | null | undefined} path
+ * @param {string | null | undefined} parentRoot
+ * @param {string[]} [checkoutPaths] Checkout roots from `git worktree list`.
+ * @returns {boolean}
+ */
+export function isNestedCheckoutPath(path, parentRoot, checkoutPaths = []) {
+  const parent = normalizePathAlias(parentRoot);
+  const containing = checkoutContainingPath(path, checkoutPaths);
+  return Boolean(parent && containing && containing !== parent && containing.startsWith(parent + "/"));
+}
+
+export function computeEffectiveRoot(currentRoot, cwd, checkoutPaths = []) {
   if (!cwd) return null;
   if (currentRoot) {
+    // A linked checkout nested inside currentRoot is a separate repository
+    // root, not a subdirectory: keep the candidate so the caller reloads
+    // against that checkout instead of collapsing back to the outer root.
+    if (isNestedCheckoutPath(cwd, currentRoot, checkoutPaths)) return cwd;
     if (cwd === currentRoot || cwd.startsWith(currentRoot + "/")) {
       return currentRoot;
     }

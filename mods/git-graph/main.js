@@ -69,6 +69,7 @@ import {
   buildDiffView,
   lineSegments,
   computeEffectiveRoot,
+  isNestedCheckoutPath,
   wrapInlineRows,
   wrapSplitRows,
   isLayoutNodeVisible,
@@ -305,9 +306,13 @@ const rootBySpace = new Map();
  * @param {string | null} manualRoot Repository selected explicitly in the graph.
  * @param {string | null} currentRoot Last repository resolved by Git.
  * @param {string | null} manualOn Machine for the explicitly selected repository.
+ * @param {string[]} [checkoutPaths] Known checkout roots of the current
+ *   repository, so a terminal inside a linked checkout nested in
+ *   `currentRoot` (or in a pinned location) resolves to that checkout
+ *   instead of being treated as a subdirectory of the outer checkout.
  * @returns {{ cwd: string | null, on: string | null }}
  */
-function resolveLocation(manualRoot, currentRoot, manualOn = null) {
+function resolveLocation(manualRoot, currentRoot, manualOn = null, checkoutPaths = []) {
   if (manualRoot) {
     return { cwd: manualRoot, on: manualOn };
   }
@@ -333,36 +338,40 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
     return { cwd, on };
   };
 
-  // A pinned space is anchored to its project. Terminals inside it may cd
-  // anywhere; they must not move the graph off the pin.
-  const pinnedLoc = (shared("spaces.pinned_locations") ?? {})[space?.id];
-  if (pinnedLoc) return found(pinnedLoc);
-
   const allPanes = panes();
+  const focusedPane = mine && f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+  const focusedCwd = focusedPane?.cwd || (mine && f?.terminal ? f?.cwd : null);
+
+  // A pinned space is anchored to its project. Terminals inside it may cd
+  // anywhere; they must not move the graph off the pin — except into a
+  // linked checkout nested in the pinned project (`.worktrees/<slug>`),
+  // which is a different checkout of that same project, not a subdirectory
+  // of it. A focused mod pane (a diff tab) has no cwd of its own, so there
+  // the repository this space resolved last is kept when it is such a
+  // nested checkout, instead of flipping back to the pin.
+  const pinnedLoc = (shared("spaces.pinned_locations") ?? {})[space?.id];
+  if (pinnedLoc) {
+    const remembered = space?.id ? rootBySpace.get(space.id) : null;
+    if (focusedCwd && isNestedCheckoutPath(focusedCwd, pinnedLoc, checkoutPaths)) {
+      return found(focusedCwd);
+    }
+    if (!focusedCwd && remembered && isNestedCheckoutPath(remembered, pinnedLoc, checkoutPaths)) {
+      return found(remembered);
+    }
+    return found(pinnedLoc);
+  }
 
   // 1. The terminal you are looking at: the graph follows it, unless it is
-  //    already inside the repo on screen.
-  const normAlias = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/Documents\/Workspaces(?=\/|$)/, "/workspaces");
-  const focusedPane = mine && f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+  //    already inside the repo on screen. A linked checkout nested inside
+  //    that repo counts as a different checkout, not as a subdirectory.
   // A focused mod pane (a diff tab, for example) has no folder of its own.
   // Keep the repository this space resolved last, never another space's. The
   // file editor is the exception: its active file still selects the repo.
   if (focusedPane?.mod && focusedPane.mod !== FILE_EDITOR_MOD && space?.id && rootBySpace.has(space.id)) {
     return { cwd: rootBySpace.get(space.id), on };
   }
-  const focusedCwd = focusedPane?.cwd || (mine && f?.terminal ? f?.cwd : null);
   if (focusedCwd) {
-    if (currentRoot) {
-      if (focusedCwd === currentRoot || focusedCwd.startsWith(currentRoot + "/")) {
-        return found(currentRoot);
-      }
-      const normRoot = normAlias(currentRoot);
-      const normCwd = normAlias(focusedCwd);
-      if (normRoot && (normCwd === normRoot || normCwd.startsWith(normRoot + "/"))) {
-        return found(currentRoot);
-      }
-    }
-    return found(focusedCwd);
+    return found(computeEffectiveRoot(currentRoot, focusedCwd, checkoutPaths));
   }
 
   // 2. Editor panes have no cwd. Use the active tab's registered file so Git
@@ -375,7 +384,7 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
       const filePath = resolveRepoPath(entry.root, entry.file);
       if (entry.file && filePath.startsWith("/")) {
         const fileFolder = filePath.slice(0, Math.max(1, filePath.lastIndexOf("/")));
-        return found(computeEffectiveRoot(currentRoot, fileFolder));
+        return found(computeEffectiveRoot(currentRoot, fileFolder, checkoutPaths));
       }
     }
   }
@@ -383,17 +392,7 @@ function resolveLocation(manualRoot, currentRoot, manualOn = null) {
   // 3. The terminal in this mod's own tab: the pane it was split beside.
   const activeTabPane = mine ? allPanes.find((p) => p.tab === f?.tab && p.cwd && !p.mod) : null;
   if (activeTabPane?.cwd) {
-    if (currentRoot) {
-      if (activeTabPane.cwd === currentRoot || activeTabPane.cwd.startsWith(currentRoot + "/")) {
-        return found(currentRoot);
-      }
-      const normRoot = normAlias(currentRoot);
-      const normCwd = normAlias(activeTabPane.cwd);
-      if (normRoot && (normCwd === normRoot || normCwd.startsWith(normRoot + "/"))) {
-        return found(currentRoot);
-      }
-    }
-    return found(activeTabPane.cwd);
+    return found(computeEffectiveRoot(currentRoot, activeTabPane.cwd, checkoutPaths));
   }
 
   // 4. The space itself.
@@ -1764,12 +1763,21 @@ export default class GitGraph extends View {
   }
 
   getLocation() {
-    return resolveLocation(this.manualRoot, this.root, this.manualOn);
+    return resolveLocation(
+      this.manualRoot,
+      this.root,
+      this.manualOn,
+      this.checkouts.map((c) => c.path)
+    );
   }
 
   getKey() {
     const loc = this.getLocation();
-    const effectiveRoot = computeEffectiveRoot(this.root, loc.cwd);
+    const effectiveRoot = computeEffectiveRoot(
+      this.root,
+      loc.cwd,
+      this.checkouts.map((c) => c.path)
+    );
     return JSON.stringify({ root: effectiveRoot, on: loc.on });
   }
 

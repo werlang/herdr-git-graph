@@ -4,6 +4,8 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   computeEffectiveRoot,
+  checkoutContainingPath,
+  isNestedCheckoutPath,
   isLayoutNodeVisible,
   parseRefs,
   resolveDisplayRefs,
@@ -579,6 +581,66 @@ test("computeEffectiveRoot: handles repo switching, subdirectories, and empty lo
   assert.equal(computeEffectiveRoot("/path/to/repoA", null), null);
   assert.equal(computeEffectiveRoot("/path/to/repoA", ""), null);
   assert.equal(computeEffectiveRoot(null, null), null);
+});
+
+test("computeEffectiveRoot: a linked checkout nested in the current root is a new root, not a subdirectory", () => {
+  const checkouts = ["/repo", "/repo/.worktrees/feature", "/elsewhere/wt"];
+
+  // Terminal (or editor folder) inside the nested checkout keeps its path so
+  // the graph reloads against that checkout instead of the outer repo.
+  assert.equal(
+    computeEffectiveRoot("/repo", "/repo/.worktrees/feature", checkouts),
+    "/repo/.worktrees/feature"
+  );
+  assert.equal(
+    computeEffectiveRoot("/repo", "/repo/.worktrees/feature/web/src", checkouts),
+    "/repo/.worktrees/feature/web/src"
+  );
+
+  // An ordinary subdirectory still collapses to the current root, and so
+  // does a sibling whose name only shares the checkout's prefix.
+  assert.equal(computeEffectiveRoot("/repo", "/repo/web", checkouts), "/repo");
+  assert.equal(computeEffectiveRoot("/repo", "/repo/.worktrees/feature-2/web", checkouts), "/repo");
+
+  // Already on the nested checkout: its subdirectories collapse to it.
+  assert.equal(
+    computeEffectiveRoot("/repo/.worktrees/feature", "/repo/.worktrees/feature/web", checkouts),
+    "/repo/.worktrees/feature"
+  );
+
+  // Without known checkout paths the previous behaviour is kept until the
+  // first `git worktree list` arrives.
+  assert.equal(computeEffectiveRoot("/repo", "/repo/.worktrees/feature/web"), "/repo");
+  assert.equal(computeEffectiveRoot("/repo", "/repo/.worktrees/feature/web", []), "/repo");
+});
+
+test("isNestedCheckoutPath: only paths inside a checkout nested in the parent root", () => {
+  const checkouts = ["/repo", "/repo/.worktrees/feature/", "/repo/.worktrees/feature/inner"];
+
+  assert.equal(isNestedCheckoutPath("/repo/.worktrees/feature/web", "/repo", checkouts), true);
+  assert.equal(isNestedCheckoutPath("/repo/.worktrees/feature", "/repo", checkouts), true);
+
+  // The parent checkout itself and ordinary subdirectories are not nested.
+  assert.equal(isNestedCheckoutPath("/repo", "/repo", checkouts), false);
+  assert.equal(isNestedCheckoutPath("/repo/web", "/repo", checkouts), false);
+  assert.equal(isNestedCheckoutPath("/repo/.worktrees", "/repo", checkouts), false);
+
+  // Outside the parent, unknown checkouts, and empty inputs never match.
+  assert.equal(isNestedCheckoutPath("/elsewhere/wt", "/repo", checkouts), false);
+  assert.equal(isNestedCheckoutPath("/repo/.worktrees/feature/web", "/repo", []), false);
+  assert.equal(isNestedCheckoutPath(null, "/repo", checkouts), false);
+  assert.equal(isNestedCheckoutPath("/repo/.worktrees/feature/web", null, checkouts), false);
+
+  // Deepest checkout wins, and the Documents/Workspaces alias spellings agree.
+  assert.equal(checkoutContainingPath("/repo/.worktrees/feature/inner/src", checkouts), "/repo/.worktrees/feature/inner");
+  assert.equal(
+    isNestedCheckoutPath(
+      "/Users/x/Documents/Workspaces/repo/.worktrees/feature",
+      "/Users/x/workspaces/repo",
+      ["/Users/x/workspaces/repo", "/Users/x/workspaces/repo/.worktrees/feature"]
+    ),
+    true
+  );
 });
 
 test("parseRefs: parses decorated refs correctly", () => {
