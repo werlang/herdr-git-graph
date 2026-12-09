@@ -495,6 +495,13 @@ export default class GitGraph extends View {
     this.spaceActionsAvailable = null;
     // Every checkout of this repo from `git worktree list` (see parseWorktreeList).
     this.checkouts = [];
+    // Checkout paths last loaded from `git worktree list`, kept for location
+    // resolution across loads. `this.checkouts` is cleared while a load
+    // switches roots; resolving locations from that transient empty list
+    // would flip the location key back to the outer checkout mid-load, then
+    // flip again when the list repopulates — an endless refresh loop when a
+    // terminal sits in a nested checkout.
+    this.knownCheckoutPaths = [];
     this.collapsedFolders = new Set();
     this.collapsedGroups = new Set(); // "staged" / "changes" in the working-tree list
     this.diffRows = [];
@@ -1763,21 +1770,12 @@ export default class GitGraph extends View {
   }
 
   getLocation() {
-    return resolveLocation(
-      this.manualRoot,
-      this.root,
-      this.manualOn,
-      this.checkouts.map((c) => c.path)
-    );
+    return resolveLocation(this.manualRoot, this.root, this.manualOn, this.knownCheckoutPaths);
   }
 
   getKey() {
     const loc = this.getLocation();
-    const effectiveRoot = computeEffectiveRoot(
-      this.root,
-      loc.cwd,
-      this.checkouts.map((c) => c.path)
-    );
+    const effectiveRoot = computeEffectiveRoot(this.root, loc.cwd, this.knownCheckoutPaths);
     return JSON.stringify({ root: effectiveRoot, on: loc.on });
   }
 
@@ -2373,6 +2371,8 @@ export default class GitGraph extends View {
         }
 
         this.root = root;
+        this.checkouts = checkouts;
+        this.knownCheckoutPaths = checkouts.map((c) => c.path);
         this.context = this.getKey();
         this.on = on;
         this.hasHead = hasHead;
@@ -2389,7 +2389,6 @@ export default class GitGraph extends View {
         this.gitlinks = gitlinks;
         this.stagedCount = stagedCount;
         this.stashes = stashes;
-        this.checkouts = checkouts;
         this.commits = commits;
         this.error = logError;
         // A new HEAD, checkout or machine invalidates a loaded Amend message.
