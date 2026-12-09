@@ -9,6 +9,7 @@ import {
   isLayoutNodeVisible,
   parseRefs,
   resolveDisplayRefs,
+  prioritizeDisplayRefs,
   badgeTooltip,
   isWipCommit,
   extraRefsTooltip,
@@ -1642,6 +1643,36 @@ test("resolveDisplayRefs: folds HEAD and pairs local with remote refs", () => {
   // Tag
   assert.equal(displayRefs[2].kind, "tag");
   assert.equal(displayRefs[2].text, "v1.0.0");
+});
+
+test("prioritizeDisplayRefs: selected branch badge beats the +N cap, others untouched", () => {
+  // Tip commit shared by a tag, origin/main and the selected feature branch:
+  // git orders the feature pill last, where the renderer's 2-badge cap would
+  // collapse it into "+N" and the selected branch would not show at all.
+  const refs = [
+    { kind: "tag", text: "v0.5.6" },
+    { kind: "remote", text: "origin/main" },
+    { kind: "local", text: "feat/admin-email-schedules" },
+    { kind: "local", text: "main" },
+  ];
+  const ordered = prioritizeDisplayRefs(refs, "feat/admin-email-schedules");
+  assert.deepEqual(
+    ordered.map((r) => r.text),
+    ["feat/admin-email-schedules", "v0.5.6", "origin/main", "main"]
+  );
+  assert.equal(refs[0].text, "v0.5.6", "input not mutated");
+
+  // A paired local+remote pill matches either side of the filter.
+  const paired = [
+    { kind: "tag", text: "v1" },
+    { kind: "local", text: "main", pairedRemote: { kind: "remote", text: "origin/main" } },
+  ];
+  assert.equal(prioritizeDisplayRefs(paired, "origin/main")[0].text, "main");
+
+  // "all" / "current" / unknown branches keep git's order.
+  for (const filter of ["all", "current", "feat/nope", "", null]) {
+    assert.deepEqual(prioritizeDisplayRefs(refs, filter), refs);
+  }
 });
 
 test("parseCommitLog: parses unit-separated git log lines into rich commit objects", () => {

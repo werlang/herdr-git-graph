@@ -45,6 +45,7 @@ import {
   parseRefs,
   parseCommitLog,
   resolveDisplayRefs,
+  prioritizeDisplayRefs,
   isWipCommit,
   badgeTooltip,
   extraRefsTooltip,
@@ -5702,7 +5703,12 @@ export default class GitGraph extends View {
 
   renderCommitRow(commit, t, isCompact, cx) {
     const isSelected = this.selectedCommit?.hash === commit.hash && !this.selectedCommit.isWorkingTree;
-    const displayRefs = commit.displayRefs || resolveDisplayRefs(commit.refs || []);
+    // The selected branch's badge always comes first, so the "+N" cap below
+    // can never hide the very branch the graph is filtered to.
+    const displayRefs = prioritizeDisplayRefs(
+      commit.displayRefs || resolveDisplayRefs(commit.refs || []),
+      this.branchFilter
+    );
 
     // Q5 & Q1: Cap badges to max 2 + "+N" chip if > 3 (or > 2 in compact)
     const maxVisibleRefs = isCompact ? 2 : 3;

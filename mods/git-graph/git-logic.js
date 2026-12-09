@@ -785,6 +785,27 @@ export function resolveDisplayRefs(refs) {
 }
 
 /**
+ * Orders display refs so the ref matching the active branch filter comes
+ * first. The row renderer caps visible badges and collapses the rest into a
+ * "+N" chip, so without this the selected branch can be hidden in that chip
+ * on its own tip commit (e.g. a merged branch pointing at the same commit as
+ * a tag and origin/main). A paired local+remote pill matches either side.
+ *
+ * @param {Array<any>} displayRefs
+ * @param {string} branchFilter "all" | "current" | explicit branch/ref name
+ * @returns {Array<any>} a new array; the input is not mutated
+ */
+export function prioritizeDisplayRefs(displayRefs, branchFilter) {
+  if (!Array.isArray(displayRefs) || displayRefs.length < 2) return [...(displayRefs || [])];
+  if (!branchFilter || branchFilter === "all" || branchFilter === "current") return [...displayRefs];
+  const idx = displayRefs.findIndex(
+    (r) => r && (r.text === branchFilter || r.pairedRemote?.text === branchFilter)
+  );
+  if (idx <= 0) return [...displayRefs];
+  return [displayRefs[idx], ...displayRefs.slice(0, idx), ...displayRefs.slice(idx + 1)];
+}
+
+/**
  * Computes the full text tooltip for a ref badge. A branch checked out in a
  * linked worktree says so and names that checkout's path.
  *
