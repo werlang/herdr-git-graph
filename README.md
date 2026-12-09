@@ -180,7 +180,9 @@ The panel resolves its repository from the selected space, checks that location
 and panel visibility every 100 ms in memory, and reloads as soon as it opens or changes — so switching spaces
 or opening the Changes tab updates the Changes panel immediately with fresh status.
 In an unpinned space, the panel follows the focused terminal or the active
-file-editor tab. A pinned space keeps its pinned folder. While a diff tab or
+file-editor tab. A pinned space keeps its pinned folder, unless the focused
+terminal sits in a linked checkout nested inside that folder (for example
+`.worktrees/<slug>`), which the panel then shows instead. While a diff tab or
 another non-editor mod pane has focus, the graph keeps the repository that same
 space resolved last; each space has its own remembered root, and a diff tab is
 pinned to the repository and machine it was opened with.
