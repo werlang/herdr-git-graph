@@ -631,6 +631,10 @@ export default class GitGraph extends View {
       return;
     }
 
+    // Scroll position of the commit list, so a branch-filter change can jump
+    // back to the top where the selected branch's tip commit sits.
+    this.commitListScroll = VirtualListScrollHandle.new();
+    this.scrollToTopOnLoad = false;
     this.searchInput = InputState.new({ placeholder: "Filter commits, authors, hashes, refs…" });
     // Commit box shown with the working tree. Enter makes a new line; only the
     // button commits.
@@ -2039,6 +2043,7 @@ export default class GitGraph extends View {
       this.commits = logRes.code === 0 ? parseCommitLog(logRes.stdout) : [];
       this.error = logRes.code === 0 ? null : logRes.stderr?.trim() || `git log failed with code ${logRes.code}`;
       this.applyFilter();
+      this.consumeScrollToTop();
       this.maintainSelection(cx);
     });
   }
@@ -2396,6 +2401,7 @@ export default class GitGraph extends View {
         // The typed draft comes back instead of leaking into another commit.
         this.syncCommitContext(root, on, hasHead ? headRes.stdout.trim() : null);
         this.applyFilter();
+        this.consumeScrollToTop();
         this.maintainSelection(cx);
         this.loadRemoteTagMap(cx, { force: Boolean(options.remoteTags) });
 
@@ -2771,10 +2777,30 @@ export default class GitGraph extends View {
     }
     this.branchFilter = branch;
     this.branchDropdownOpen = false;
+    // The newly selected branch's tip is the first row of its log; if the
+    // list stays scrolled where it was, that tip (and the branch itself)
+    // is above the viewport and the selection looks like it did nothing.
+    this.scrollToTopOnLoad = true;
+    try {
+      this.commitListScroll?.scroll_to_item(0);
+    } catch {
+      // No layout yet; the flag re-issues the jump once commits land.
+    }
     if (this.root && !this.loading) {
       this.loadBranchCommits(cx);
     } else {
       this.refresh(cx);
+    }
+  }
+
+  /** Jumps the commit list to the top once, after a branch-filter load lands. */
+  consumeScrollToTop() {
+    if (!this.scrollToTopOnLoad) return;
+    this.scrollToTopOnLoad = false;
+    try {
+      this.commitListScroll?.scroll_to_item(0);
+    } catch {
+      // Handle released or not laid out yet; the next filter change retries.
     }
   }
 
@@ -6675,6 +6701,7 @@ export default class GitGraph extends View {
               }
             )
               .size_full()
+              .track_scroll(this.commitListScroll)
               .on_item_click((key, cx) => {
                 const event = this.lastListLeftClickEvent || this.lastLeftClickEvent;
                 if (key === "__WORKING_TREE__") {
