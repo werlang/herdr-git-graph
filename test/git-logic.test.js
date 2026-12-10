@@ -1223,6 +1223,20 @@ test("wrapInlineRows: prefers breaking at spaces", () => {
   );
 });
 
+test("wrapInlineRows: a range continuing past a slice drops the wrap space at the edge", () => {
+  const row = { kind: "+", newNum: 1, text: "aaa bbb ccc ddd", spans: [], changes: [[0, 15]] };
+  const rows = wrapInlineRows([row], 8);
+
+  assert.deepEqual(
+    rows.map((r) => r.text),
+    ["aaa bbb ", "ccc ddd"]
+  );
+  // The chunk-1 slice ends with the wrap space; highlighting it would make
+  // the box overshoot `bbb` by one cell.
+  assert.deepEqual(rows[0].changes, [[0, 7]]);
+  assert.deepEqual(rows[1].changes, [[0, 7]]);
+});
+
 test("wrapInlineRows: counts code points so emoji are never split", () => {
   const rows = wrapInlineRows([{ kind: " ", oldNum: 1, newNum: 1, text: "a😀bcdef" }], 2);
 

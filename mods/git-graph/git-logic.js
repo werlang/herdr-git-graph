@@ -2591,19 +2591,32 @@ export function buildDiffView(rows) {
 
 /**
  * Clips intra-line change ranges to one chunk and rebases them to its start.
+ * A range continuing past a chunk edge drops the whitespace at that edge:
+ * the wrap space sits at the end of the earlier chunk, and highlighting it
+ * makes the box overshoot the last glyph by one cell at the slice.
  *
  * @param {Array<[number, number]>} changes
- * @param {number} start
- * @param {number} end
+ * @param {number} start UTF-16 offset of the chunk in the full text
+ * @param {number} end UTF-16 offset just past the chunk
+ * @param {string} text the chunk text, for the edge whitespace checks
  * @returns {Array<[number, number]>}
  */
-function sliceRanges(changes, start, end) {
+function sliceRanges(changes, start, end, text) {
   /** @type {Array<[number, number]>} */
   const out = [];
   for (const [from, to] of changes ?? []) {
     const a = Math.max(from, start);
     const b = Math.min(to, end);
-    if (b > a) out.push([a - start, b - start]);
+    if (b <= a) continue;
+    let s = a - start;
+    let e = b - start;
+    if (from < start) {
+      while (s < e && SPACE_CHAR.test(text[s])) s++;
+    }
+    if (to > end) {
+      while (e > s && SPACE_CHAR.test(text[e - 1])) e--;
+    }
+    if (e > s) out.push([s, e]);
   }
   return out;
 }
@@ -2726,7 +2739,7 @@ function wrapCellChunks(cell, columns) {
     const chunkText = ascii ? text.slice(charIndex, endIndex) : chars.slice(charIndex, endIndex).join("");
     if (!parts.length && chunkText) parts.push({ kind: "plain", text: chunkText });
 
-    chunks.push({ text: chunkText, spans: parts, changes: sliceRanges(changes, start, end) });
+    chunks.push({ text: chunkText, spans: parts, changes: sliceRanges(changes, start, end, chunkText) });
     charIndex = endIndex;
   }
 
