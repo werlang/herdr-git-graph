@@ -32,6 +32,7 @@ import {
   buildDiffView,
   intraLineDiff,
   diffRows,
+  highlightRows,
   isDiffable,
   isBinaryDiff,
   NON_DIFFABLE_EXTENSIONS,
@@ -1257,6 +1258,37 @@ test("wrapSplitRows: wraps hunk headers once and keeps the empty side empty", ()
   assert.equal(wrapped.left.length, wrapped.right.length);
   assert.equal(wrapped.left.map((row) => row.text).join(""), left[0].text);
   assert.ok(wrapped.right.every((row) => row.text === ""));
+});
+
+test("highlightRows: tokenizer state resets at hunk boundaries", () => {
+  // The first hunk ends inside a block comment. Without a reset, the state
+  // leaks into the second hunk and its code lines render as flat comment.
+  const diff = [
+    "diff --git a/x.js b/x.js",
+    "--- a/x.js",
+    "+++ b/x.js",
+    "@@ -1,3 +1,3 @@",
+    " /**",
+    "- * old comment",
+    "+ * new comment",
+    "@@ -10,3 +10,3 @@",
+    " const a = 1;",
+    "-const b = 2;",
+    "+const c = 3;",
+  ].join("\n");
+  const rows = highlightRows(diffRows(diff), "x.js");
+  const second = rows.filter((r) => r.text?.includes("const"));
+  assert.ok(second.length >= 3);
+  for (const row of second) {
+    assert.ok(
+      row.spans.some((s) => s.kind === "keyword" && s.text === "const"),
+      `expected keyword span in ${JSON.stringify(row.text)}, got ${JSON.stringify(row.spans)}`
+    );
+    assert.ok(!row.spans.every((s) => s.kind === "comment"));
+  }
+  // Within the first hunk the comment state still applies.
+  const commented = rows.find((r) => r.text?.includes("new comment"));
+  assert.ok(commented.spans.every((s) => s.kind === "comment"));
 });
 
 test("isFreeModel and cleanModelLabel: correctly detect free models and format names", () => {

@@ -2136,7 +2136,17 @@ export function highlightRows(rows, path) {
   const newState = /** @type {any} */ ({});
 
   return rows.map((row) => {
-    if (row.kind === "@" || row.kind === "\\") return row;
+    if (row.kind === "@") {
+      // A hunk is a slice of the file: block-comment/template state from the
+      // previous slice must not leak in, or every later hunk whose lines
+      // happen to follow an unclosed `/**` renders as flat comment gray.
+      oldState.block = false;
+      oldState.quote = null;
+      newState.block = false;
+      newState.quote = null;
+      return row;
+    }
+    if (row.kind === "\\") return row;
     if (row.kind === "-") {
       return { ...row, spans: tokenizeLine(row.text, language, oldState) };
     }
