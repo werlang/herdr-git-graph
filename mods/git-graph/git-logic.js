@@ -2393,6 +2393,66 @@ function tokenDiffRanges(A, B, aStart, aEnd, bStart, bEnd, outA, outB) {
 }
 
 /**
+ * Expands a range over the rest of a word token when it already covers most
+ * of that word. Character refinement matches stray letters inside a wholly
+ * rewritten word (`for` → `per` leaves the shared `r` unmarked on both
+ * sides); the box then ends mid-word. A range covering only a minority of
+ * the word stays refined (`updateScore` → `updateScores` marks just `s`).
+ *
+ * @param {string[]} chars
+ * @param {Array<[number, number]>} ranges sorted, non-overlapping code-point ranges
+ * @returns {Array<[number, number]>}
+ */
+function snapRangesToWords(chars, ranges) {
+  const words = tokenizeCodePoints(chars, 0, chars.length).filter((token) =>
+    WORD_CHAR.test(token.text.charAt(0))
+  );
+  if (!words.length) return ranges;
+
+  /** @type {Array<[number, number]>} */
+  const snapped = [];
+  let firstWord = 0;
+  let lastWord = 0;
+  for (const [start, end] of ranges) {
+    while (firstWord < words.length && words[firstWord].end <= start) firstWord++;
+    while (lastWord < words.length && words[lastWord].end < end) lastWord++;
+    let s = start;
+    let e = end;
+    const first = words[firstWord];
+    if (first && first.start <= start && start < first.end) {
+      if ((Math.min(end, first.end) - start) * 2 > first.end - first.start) s = first.start;
+    }
+    const last = words[lastWord];
+    if (last && last.start < end && end <= last.end) {
+      if ((end - Math.max(start, last.start)) * 2 > last.end - last.start) e = last.end;
+    }
+    const previous = snapped[snapped.length - 1];
+    if (previous && s <= previous[1]) previous[1] = Math.max(previous[1], e);
+    else snapped.push([s, e]);
+  }
+  return snapped;
+}
+
+/**
+ * Drops whitespace at the edges of each range so the highlight box starts
+ * and ends on a visible glyph instead of the separating space. A range that
+ * is entirely whitespace (the change itself) is kept as is.
+ *
+ * @param {string[]} chars
+ * @param {Array<[number, number]>} ranges
+ * @returns {Array<[number, number]>}
+ */
+function trimRangeWhitespace(chars, ranges) {
+  return ranges.map(([start, end]) => {
+    let s = start;
+    let e = end;
+    while (s < e && SPACE_CHAR.test(chars[s])) s++;
+    while (e > s && SPACE_CHAR.test(chars[e - 1])) e--;
+    return e > s ? [s, e] : [start, end];
+  });
+}
+
+/**
  * The character ranges that differ between two lines.
  *
  * Returns half-open UTF-16 ranges for each side, ready to be laid over the
@@ -2411,11 +2471,13 @@ export function intraLineDiff(oldText, newText) {
   const outB = [];
   tokenDiffRanges(A, B, 0, A.length, 0, B.length, outA, outB);
 
+  const rangesA = trimRangeWhitespace(A, snapRangesToWords(A, outA));
+  const rangesB = trimRangeWhitespace(B, snapRangesToWords(B, outB));
   const offsetsA = codePointOffsets(A);
   const offsetsB = codePointOffsets(B);
   return {
-    old: outA.map(([start, end]) => [offsetsA[start], offsetsA[end]]),
-    new: outB.map(([start, end]) => [offsetsB[start], offsetsB[end]]),
+    old: rangesA.map(([start, end]) => [offsetsA[start], offsetsA[end]]),
+    new: rangesB.map(([start, end]) => [offsetsB[start], offsetsB[end]]),
   };
 }
 

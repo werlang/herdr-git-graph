@@ -1079,6 +1079,53 @@ test("intraLineDiff: marks only changed digit, including with emojis before chan
   assert.equal(newEmoji.slice(diffEmoji.new[0][0], diffEmoji.new[0][1]), "2");
 });
 
+test("intraLineDiff: highlights whole rewritten words, not stray shared letters", () => {
+  // Character refinement matches the shared `r` in `for`/`per`, which used to
+  // highlight only `pe` on the new side when the line was sliced into wrapped
+  // chunks. A range covering most of a word snaps to the whole word.
+  const shorthand = intraLineDiff("x for y", "x per y");
+  assert.deepEqual(shorthand.old, [[2, 5]]);
+  assert.deepEqual(shorthand.new, [[2, 5]]);
+
+  const bundled = intraLineDiff("bundled email", "grouped email");
+  assert.deepEqual(bundled.old, [[0, 7]]);
+  assert.deepEqual(bundled.new, [[0, 7]]);
+
+  const screenshotLine = intraLineDiff(
+    " * @param {number} [maxPerBatch=getAdminEmailMaxRecipientsPerBatch()] Maximum recipients for a bundled email.",
+    " * @param {number} [maxPerBatch=getAdminEmailMaxRecipientsPerBatch()] Maximum recipients per bundled email batch."
+  );
+  assert.deepEqual(screenshotLine.old, [[89, 94]]);
+  assert.deepEqual(screenshotLine.new, [
+    [89, 92],
+    [107, 112],
+  ]);
+
+  // Range edges stop at visible glyphs rather than the separating space.
+  const spaced = intraLineDiff(
+    " * stay within `maxPerBatch` recipients).",
+    " * `maxPerBatch` recipients across `to`, `cc`, and `bcc`."
+  );
+  assert.deepEqual(spaced.old, [
+    [3, 14],
+    [39, 40],
+  ]);
+  assert.deepEqual(spaced.new, [[28, 56]]);
+
+  // A minority of a word stays refined: only the inserted letters are marked.
+  const refined = intraLineDiff("updateScore()", "updateScores()");
+  assert.deepEqual(refined.old, []);
+  assert.deepEqual(refined.new, [[11, 12]]);
+  const deleted = intraLineDiff("maxPerBatch", "maxBatch");
+  assert.deepEqual(deleted.old, [[3, 6]]);
+  assert.deepEqual(deleted.new, []);
+
+  // A purely whitespace change is still marked.
+  const spaceOnly = intraLineDiff("foobar", "foo bar");
+  assert.deepEqual(spaceOnly.old, []);
+  assert.deepEqual(spaceOnly.new, [[3, 4]]);
+});
+
 test("diffRows: parses hunk header numbering and assigns old/new line numbers", () => {
   const diff = `diff --git a/foo.js b/foo.js
 index 1234567..89abcdef 100644
@@ -1289,6 +1336,23 @@ test("highlightRows: tokenizer state resets at hunk boundaries", () => {
   // Within the first hunk the comment state still applies.
   const commented = rows.find((r) => r.text?.includes("new comment"));
   assert.ok(commented.spans.every((s) => s.kind === "comment"));
+});
+
+test("wrapSplitRows: sliced chunks keep the whole-word highlight intact", () => {
+  const diff = [
+    "@@ -1,1 +1,1 @@",
+    "- * @param {number} [maxPerBatch=getAdminEmailMaxRecipientsPerBatch()] Maximum recipients for a bundled email.",
+    "+ * @param {number} [maxPerBatch=getAdminEmailMaxRecipientsPerBatch()] Maximum recipients per bundled email batch.",
+  ].join("\n");
+  const view = buildDiffView(highlightRows(diffRows(diff), "admin-email.js"));
+  const wrapped = wrapSplitRows(view.left, view.right, 43);
+  const highlighted = (cell) =>
+    cell ? lineSegments(cell.spans, cell.changes).filter((span) => span.changed).map((span) => span.text).join("") : "";
+
+  const chunk = wrapped.left.find((row) => row.kind === "pair" && row.right?.text.startsWith("recipients per"));
+  assert.ok(chunk);
+  assert.equal(highlighted(chunk.right), "perbatch");
+  assert.equal(highlighted(chunk.left), "for a");
 });
 
 test("isFreeModel and cleanModelLabel: correctly detect free models and format names", () => {
