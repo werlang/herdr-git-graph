@@ -621,7 +621,9 @@ export default class GitGraph extends View {
       // Only a working-tree diff can change under us; a commit's cannot.
       if (this.diffKind === "worktree") {
         cx.timer.every(10000, (cx) => this.loadDiffTab(cx));
-        cx.timer.every(100, (cx) => {
+        // Every open diff tab runs this, shown or not, and each check copies
+        // Herdr's spaces and panes into JavaScript: keep it slow.
+        cx.timer.every(500, (cx) => {
           const visible = this.isViewVisible();
           const justOpened = visible && !this.wasVisible;
           this.wasVisible = visible;
