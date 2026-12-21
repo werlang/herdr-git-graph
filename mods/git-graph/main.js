@@ -609,7 +609,8 @@ export default class GitGraph extends View {
     // installing or turning one off applies without reopening the tab.
     this.detectFileEditor(cx);
     this.detectSpaceActions(cx);
-    cx.timer.every(15000, (cx) => {
+    cx.timer.every(60000, (cx) => {
+      if (herdrWindow()?.visible === false) return;
       this.detectFileEditor(cx);
       this.detectSpaceActions(cx);
     });
@@ -617,13 +618,21 @@ export default class GitGraph extends View {
     if (this.diffMode) {
       this.diffScroll = VirtualListScrollHandle.new();
       this.loadDiffTab(cx);
-      this.wasVisible = this.isViewVisible();
+      this._cx = cx;
+    this._visCheckPending = false;
+    this.wasVisible = this.isViewVisible();
       // Only a working-tree diff can change under us; a commit's cannot.
       if (this.diffKind === "worktree") {
-        cx.timer.every(10000, (cx) => this.loadDiffTab(cx));
+        cx.timer.every(10000, (cx) => {
+          if (this.isViewVisible()) this.loadDiffTab(cx);
+        });
         // Every open diff tab runs this, shown or not, and each check copies
         // Herdr's spaces and panes into JavaScript: keep it slow.
-        cx.timer.every(500, (cx) => {
+        cx.timer.every(1000, (cx) => {
+          if (herdrWindow()?.visible === false) {
+            this.wasVisible = false;
+            return;
+          }
           const visible = this.isViewVisible();
           const justOpened = visible && !this.wasVisible;
           this.wasVisible = visible;
@@ -670,7 +679,7 @@ export default class GitGraph extends View {
     if (this.hasTreeAgent() || this.hasMessageAgent()) {
       cx.timer.after(500, (cx) => this.pollTreeAgents(cx));
     }
-    cx.timer.every(3000, (cx) => this.pollTreeAgents(cx));
+    cx.timer.every(10000, (cx) => this.pollTreeAgents(cx));
     this.searchInput.on("change", (_e, cx) => {
       this.searchQuery = this.searchInput.value().toLowerCase().trim();
       this.applyFilter();
@@ -696,29 +705,36 @@ export default class GitGraph extends View {
       }
     });
 
+    this._cx = cx;
+    this._visCheckPending = false;
     this.wasVisible = this.isViewVisible();
     cx.timer.after(1, (cx) => {
       if (this.context === null) this.refresh(cx);
     });
     // Hidden copies (other tabs or spaces) skip the git sweep: the visibility
     // watcher below refreshes them as soon as they are shown again.
-    cx.timer.every(10000, (cx) => {
+    cx.timer.every(30000, (cx) => {
       if (this.isViewVisible()) this.refresh(cx);
     });
     // Switching spaces or opening the Changes panel does not re-render the
     // panel by itself: watch visibility and location (in memory only, no git)
     // so the graph reloads automatically as soon as it opens or changes.
-    cx.timer.every(100, (cx) => {
+    cx.timer.every(2000, (cx) => {
       const visible = this.isViewVisible();
-      const justOpened = visible && !this.wasVisible;
-      this.wasVisible = visible;
+      if (!visible) {
+        this.wasVisible = false;
+        if (this.hasTreeAgent()) this.syncTreeAgentPeek(cx);
+        return;
+      }
+      const justOpened = !this.wasVisible;
+      this.wasVisible = true;
       if (justOpened || this.getKey() !== this.context) {
         this.refresh(cx);
       } else if (this.graphLoad && Date.now() >= this.graphLoad.deadline) {
         this.error = "Git graph refresh timed out. Press r to retry.";
         this.finishGraphLoad(this.graphLoad, cx);
       }
-      this.syncTreeAgentPeek(cx);
+      if (this.hasTreeAgent()) this.syncTreeAgentPeek(cx);
     });
   }
 
@@ -1787,6 +1803,7 @@ export default class GitGraph extends View {
   }
 
   isViewVisible() {
+    if (herdrWindow()?.visible === false) return false;
     const p = props();
     if (p?.panel) {
       const root = layout();
@@ -8406,8 +8423,10 @@ export default class GitGraph extends View {
    * @param {import("./gpui-kit.js").Context} cx
    */
   pollTreeAgents(cx) {
+    const keys = this.aiWorkerKeys();
+    if (!keys.length) return;
     this.syncTreeAgentPeek(cx);
-    for (const key of this.aiWorkerKeys()) {
+    for (const key of keys) {
       const agent = this.getTreeAgent(key);
       if (agent) this.pollTreeAgent(cx, key, agent);
     }
@@ -11978,7 +11997,17 @@ export default class GitGraph extends View {
       return this.renderDiffTab(cx);
     }
     const visible = this.isViewVisible();
+    const justOpened = visible && !this.wasVisible;
     this.wasVisible = visible;
+    if (visible && (justOpened || this.getKey() !== this.context) && !this._visCheckPending && this._cx) {
+      this._visCheckPending = true;
+      this._cx.timer.after(0, (timerCx) => {
+        this._visCheckPending = false;
+        if (this.isViewVisible() && this.getKey() !== this.context) {
+          this.refresh(timerCx);
+        }
+      });
+    }
     // Every copy of the mod shares one split, so a space switch shows what was left in
     // the other space rather than this view's fields from before the switch.
     this.syncSplitState();
