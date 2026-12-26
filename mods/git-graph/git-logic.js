@@ -4005,3 +4005,136 @@ export function detailsPaneHeight(splitHeight, share, handle = 6, minPane = 40) 
   const min = Math.min(minPane, Math.floor(room / 2));
   return Math.round(Math.min(room - min, Math.max(min, room * clampDetailsShare(share))));
 }
+
+/**
+ * Row count above which the file tree switches from an eager flex column to a
+ * virtualized `uniform_list`. Keeps small trees interactive (hover-reveal
+ * buttons and per-button tooltips) while preventing QuickJS `interrupted`
+ * timeouts on repositories or commits with hundreds or thousands of files.
+ */
+export const VIRTUAL_TREE_THRESHOLD = 120;
+
+/**
+ * Produces a unique key for one tree row inside `uniform_list`, prefixing
+ * directory vs file and the optional working-tree group so parked nodes and
+ * partly staged paths never collide.
+ */
+function uniqueTreeItemKey(baseKey, seen) {
+  if (!seen.has(baseKey)) {
+    seen.add(baseKey);
+    return baseKey;
+  }
+  let n = 2;
+  while (seen.has(`${baseKey}#${n}`)) n++;
+  const unique = `${baseKey}#${n}`;
+  seen.add(unique);
+  return unique;
+}
+
+/**
+ * Flattens working-tree groups (Staged Changes / Changes) into both per-group
+ * row arrays (for eager rendering) and a single uniform-height item list (for
+ * virtualized rendering when the tree is large).
+ *
+ * @param {Array<{ id: string, label: string, files: any[] }>} groups
+ * @param {Set<string>} collapsedGroups
+ * @param {Set<string>} collapsedFolders
+ * @returns {{ groupRows: Map<string, any[]>, items: any[] }}
+ */
+export function buildVirtualWorkingTreeItems(groups, collapsedGroups, collapsedFolders) {
+  const groupRows = new Map();
+  const items = [];
+  const seen = new Set();
+
+  for (const group of groups || []) {
+    const open = !collapsedGroups?.has(group.id);
+    const prefix = `${group.id}:`;
+    let rows = [];
+    if (open) {
+      const collapsed = new Set();
+      if (collapsedFolders) {
+        for (const k of collapsedFolders) {
+          if (k.startsWith(prefix)) collapsed.add(k.slice(prefix.length));
+        }
+      }
+      rows = flattenFileTree(buildFileTree(group.files || []), 0, collapsed, []);
+    }
+    groupRows.set(group.id, rows);
+    items.push({
+      kind: "group",
+      key: uniqueTreeItemKey(`group:${group.id}`, seen),
+      group,
+      open,
+      count: (group.files || []).length,
+    });
+    for (const row of rows) {
+      const rowKey = `${group.id}:${row.path}`;
+      const baseKey = `${row.isDir ? "dir" : "file"}:${rowKey}`;
+      items.push({
+        kind: "row",
+        key: uniqueTreeItemKey(baseKey, seen),
+        group: group.id,
+        rowKey,
+        row,
+      });
+    }
+  }
+
+  return { groupRows, items };
+}
+
+/**
+ * Wraps flattened commit/stash file-tree rows as uniform-list items with
+ * guaranteed-unique keys.
+ *
+ * @param {any[]} rows
+ * @returns {any[]}
+ */
+export function buildVirtualCommitTreeItems(rows) {
+  const items = [];
+  const seen = new Set();
+  for (const row of rows || []) {
+    const baseKey = `${row.isDir ? "dir" : "file"}:${row.path}`;
+    items.push({
+      kind: "row",
+      key: uniqueTreeItemKey(baseKey, seen),
+      group: null,
+      rowKey: row.path,
+      row,
+    });
+  }
+  return items;
+}
+
+/**
+ * Hit-tests a click on a virtualized working-tree group header row against its
+ * right-aligned action icons (Discard All on Changes, Stage/Unstage All).
+ *
+ * Header right-edge layout (logical px):
+ *   [Discard 18 (changes only)] [gap 6] [Action 18] [gap 6] [Count pill] [pr 8]
+ *
+ * @param {number | null | undefined} clickX Logical X coordinate inside the list.
+ * @param {number} listWidth Measured logical width of the tree list.
+ * @param {"staged" | "changes"} groupId
+ * @param {number} count Number of files in the group.
+ * @returns {"discard-all" | "stage-all" | "unstage-all" | "toggle"}
+ */
+export function workingTreeGroupHeaderAction(clickX, listWidth, groupId, count) {
+  if (typeof clickX !== "number" || !Number.isFinite(clickX) || !(listWidth > 0)) {
+    return "toggle";
+  }
+  const pillWidth = Math.max(18, String(count ?? 0).length * 6 + 10);
+  const actionRight = listWidth - 8 - pillWidth - 6;
+  const actionLeft = actionRight - 18;
+  if (clickX >= actionLeft - 2 && clickX <= actionRight + 2) {
+    return groupId === "staged" ? "unstage-all" : "stage-all";
+  }
+  if (groupId === "changes") {
+    const discardRight = actionLeft - 6;
+    const discardLeft = discardRight - 18;
+    if (clickX >= discardLeft - 2 && clickX <= discardRight + 2) {
+      return "discard-all";
+    }
+  }
+  return "toggle";
+}

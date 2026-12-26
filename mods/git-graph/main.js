@@ -52,6 +52,10 @@ import {
   computeLanes,
   buildFileTree,
   flattenFileTree,
+  VIRTUAL_TREE_THRESHOLD,
+  buildVirtualWorkingTreeItems,
+  buildVirtualCommitTreeItems,
+  workingTreeGroupHeaderAction,
   detailsColumns,
   tagArgs,
   deleteTagArgs,
@@ -505,6 +509,10 @@ export default class GitGraph extends View {
     this.knownCheckoutPaths = [];
     this.collapsedFolders = new Set();
     this.collapsedGroups = new Set(); // "staged" / "changes" in the working-tree list
+    this.treeListWidth = 0;
+    this.lastTreeLeftClickEvent = null;
+    this.treeCacheVersion = 0;
+    this._treeCache = null;
     this.diffRows = [];
     this.diffLeft = [];
     this.diffRight = [];
@@ -645,6 +653,7 @@ export default class GitGraph extends View {
     // Scroll position of the commit list, so a branch-filter change can jump
     // back to the top where the selected branch's tip commit sits.
     this.commitListScroll = VirtualListScrollHandle.new();
+    this.treeListScroll = VirtualListScrollHandle.new();
     this.scrollToTopOnLoad = false;
     this.searchInput = InputState.new({ placeholder: "Filter commits, authors, hashes, refs…" });
     // Commit box shown with the working tree. Enter makes a new line; only the
@@ -2845,6 +2854,7 @@ export default class GitGraph extends View {
     this.commitFiles = [];
     this.selectedFile = null;
     this.collapsedFolders.clear();
+    this.treeCacheVersion++;
     // Closing the pane is a state of its own, so it survives refreshes and space
     // switches; picking a commit again opens it.
     this.setDetailsClosed(true);
@@ -2868,6 +2878,7 @@ export default class GitGraph extends View {
     this.commitFiles = this.workingTreeFiles;
     this.selectedFile = null;
     this.collapsedFolders.clear();
+    this.treeCacheVersion++;
     this.setDetailsClosed(false);
     cx.notify();
   }
@@ -2880,6 +2891,7 @@ export default class GitGraph extends View {
     this.setDetailsClosed(false);
     this.selectedFile = null;
     this.collapsedFolders.clear();
+    this.treeCacheVersion++;
 
     const hash = commit.hash;
     const cached = this.commitDetailsCache.get(hash);
@@ -2971,6 +2983,7 @@ export default class GitGraph extends View {
     } else {
       this.collapsedFolders.add(path);
     }
+    this.treeCacheVersion++;
     cx.notify();
   }
 
@@ -6062,6 +6075,7 @@ export default class GitGraph extends View {
   /** Collapse every folder, or expand them all when they are already collapsed. */
   toggleAllFolders(folderPaths, allCollapsed, cx) {
     this.collapsedFolders = allCollapsed ? new Set() : new Set(folderPaths);
+    this.treeCacheVersion++;
     cx.notify();
   }
 
@@ -6144,9 +6158,11 @@ export default class GitGraph extends View {
   /**
    * One VS Code-style folder or file row in the changes tree. `group` keeps
    * ids, hover and folder collapse apart when a path is listed under both
-   * Staged Changes and Changes.
+   * Staged Changes and Changes. When `virtual` is true (rendered inside
+   * `uniform_list`), event handlers and inline action buttons are omitted so
+   * the list's `on_item_click` / `on_item_secondary_click` own interaction.
    */
-  renderTreeRow(row, t, cx, group = null) {
+  renderTreeRow(row, t, cx, group = null, { virtual = false } = {}) {
     const key = group ? `${group}:${row.path}` : row.path;
     const isFileSelected = !row.isDir && this.selectedFile === row.path;
     const iconPath = row.isDir ? FOLDER_ICON_PATH : fileIconPath(row.name, isLightColor(t.background));
@@ -6171,32 +6187,35 @@ export default class GitGraph extends View {
       .hover((s) => s.bg(color(isFileSelected ? t.selected : t.hover)))
       .when(!this.contextMenu, (e) => e.tooltip(tip))
       .cursor_pointer()
-      .on_hover((hovered, cx) => {
-        if (hovered) {
-          if (this.hoveredFilePath !== key) {
-            this.hoveredFilePath = key;
-            cx.notify();
-          }
-        } else if (this.hoveredFilePath === key) {
-          this.hoveredFilePath = null;
-          cx.notify();
-        }
-      })
-      .on_click((_e, cx) => {
-        if (row.isDir) this.toggleFolder(key, cx);
-        else if (diffable) {
-          this.openDiffTab(row.path, cx, {
-            side: group === "staged" ? "staged" : group === "changes" ? "unstaged" : null,
-          });
-        } else {
-          this.selectedFile = row.path;
-          cx.notify();
-        }
-      })
-      .when(!row.isDir, (e) =>
-        e.on_mouse_down("right", (event, cx) => {
-          this.openFileContextMenu(row, event, cx);
-        })
+      .when(!virtual, (e) =>
+        e
+          .on_hover((hovered, cx) => {
+            if (hovered) {
+              if (this.hoveredFilePath !== key) {
+                this.hoveredFilePath = key;
+                cx.notify();
+              }
+            } else if (this.hoveredFilePath === key) {
+              this.hoveredFilePath = null;
+              cx.notify();
+            }
+          })
+          .on_click((_e, cx) => {
+            if (row.isDir) this.toggleFolder(key, cx);
+            else if (diffable) {
+              this.openDiffTab(row.path, cx, {
+                side: group === "staged" ? "staged" : group === "changes" ? "unstaged" : null,
+              });
+            } else {
+              this.selectedFile = row.path;
+              cx.notify();
+            }
+          })
+          .when(!row.isDir, (el) =>
+            el.on_mouse_down("right", (event, cx) => {
+              this.openFileContextMenu(row, event, cx);
+            })
+          )
       )
       .children(this.treeIndentGuides(row.depth, t))
       .child(
@@ -6238,7 +6257,8 @@ export default class GitGraph extends View {
               .child(row.name)
           )
           .when(
-            Boolean(this.selectedCommit?.isWorkingTree) &&
+            !virtual &&
+              Boolean(this.selectedCommit?.isWorkingTree) &&
               !row.isDir &&
               Boolean(row.file?.state) &&
               !row.file?.nestedRepo,
@@ -6247,7 +6267,7 @@ export default class GitGraph extends View {
                 this.renderStageToggleButton(row, t, cx, this.hoveredFilePath === key, group, key)
               )
           )
-          .when(!row.isDir && !row.file?.nestedRepo, (e) =>
+          .when(!virtual && !row.isDir && !row.file?.nestedRepo, (e) =>
             e.child(this.renderOpenFileButton(row.path, t, cx, this.hoveredFilePath === key, key))
           )
           // Keep the status letter and line counts right-aligned even though the
@@ -6333,113 +6353,269 @@ export default class GitGraph extends View {
     ].filter((g) => g.files.length > 0);
   }
 
-  renderWorkingTreeGroup(group, t, cx) {
-    const prefix = `${group.id}:`;
-    const collapsed = new Set(
-      [...this.collapsedFolders].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+  /**
+   * Memoizes the flattened working-tree groups and virtual item list so typing
+   * in the commit box or hovering does not rebuild a 1,000-file tree every frame.
+   */
+  getWorkingTreeData() {
+    const c = this._treeCache;
+    if (c && c.kind === "wt" && c.files === this.workingTreeFiles && c.version === this.treeCacheVersion) {
+      return c;
+    }
+    const groups = this.workingTreeGroups();
+    const { groupRows, items } = buildVirtualWorkingTreeItems(
+      groups,
+      this.collapsedGroups,
+      this.collapsedFolders
     );
-    const open = !this.collapsedGroups.has(group.id);
-    const rows = open ? flattenFileTree(buildFileTree(group.files), 0, collapsed, []) : [];
+    const itemByKey = new Map(items.map((it) => [it.key, it]));
+    const next = {
+      kind: "wt",
+      files: this.workingTreeFiles,
+      version: this.treeCacheVersion,
+      groups,
+      groupRows,
+      items,
+      itemByKey,
+    };
+    this._treeCache = next;
+    return next;
+  }
+
+  /**
+   * Memoizes the flattened commit/stash file tree across unrelated re-renders.
+   */
+  getCommitTreeData() {
+    const c = this._treeCache;
+    if (c && c.kind === "commit" && c.files === this.commitFiles && c.version === this.treeCacheVersion) {
+      return c;
+    }
+    const tree = buildFileTree(this.commitFiles);
+    const rows = flattenFileTree(tree, 0, this.collapsedFolders, []);
+    const folderPaths = this.allFolderPaths(tree);
+    const allCollapsed = folderPaths.length > 0 && folderPaths.every((p) => this.collapsedFolders.has(p));
+    const add = this.commitFiles.reduce((n, f) => n + (f.add || 0), 0);
+    const del = this.commitFiles.reduce((n, f) => n + (f.del || 0), 0);
+    const items = buildVirtualCommitTreeItems(rows);
+    const itemByKey = new Map(items.map((it) => [it.key, it]));
+    const next = {
+      kind: "commit",
+      files: this.commitFiles,
+      version: this.treeCacheVersion,
+      rows,
+      folderPaths,
+      allCollapsed,
+      add,
+      del,
+      items,
+      itemByKey,
+    };
+    this._treeCache = next;
+    return next;
+  }
+
+  renderWorkingTreeGroupHeader(group, open, t, cx, { virtual = false } = {}) {
     const count = group.files.length;
+    return h_flex()
+      .id(`tree-group-header-${group.id}`)
+      .h(24)
+      .flex_none()
+      .w_full()
+      .px(8)
+      .gap(6)
+      .items_center()
+      .bg(color(t.raised))
+      .border_b(1)
+      .border_color(color(t.border))
+      .cursor_pointer()
+      .hover((s) => s.bg(color(t.hover)))
+      .tooltip(
+        group.id === "staged"
+          ? `${count} file${count === 1 ? "" : "s"} staged for the next commit\nClick to ${open ? "collapse" : "expand"}`
+          : `${count} file${count === 1 ? "" : "s"} with unstaged changes\nClick to ${open ? "collapse" : "expand"}`
+      )
+      .when(!virtual, (e) =>
+        e.on_click((_e, cx) => {
+          if (open) this.collapsedGroups.add(group.id);
+          else this.collapsedGroups.delete(group.id);
+          this.treeCacheVersion++;
+          cx.notify();
+        })
+      )
+      .child(
+        svg(open ? "mods/git-graph/icons/chevron-down.svg" : "mods/git-graph/icons/chevron-right.svg")
+          .size(10)
+          .flex_none()
+          .text_color(color(t.dim))
+      )
+      .child(div().text_size(11).font_semibold().text_color(color(t.foreground)).child(group.label))
+      .child(div().flex_1())
+      // Discard All mirrors the WIP row's action: it confirms first and can
+      // also delete untracked files. It sits left of the group's +/− so the
+      // destructive action is never adjacent to the count badge.
+      .when(group.id === "changes", (e) =>
+        e.child(
+          h_flex()
+            .id("tree-group-discard-all")
+            .flex_none()
+            .p(3)
+            .rounded(4)
+            .cursor_pointer()
+            .hover((s) => s.bg(color(t.selected)))
+            .text_color(color(t.ansi1))
+            .tooltip("Discard all changes… (cannot be undone)")
+            .when(!virtual, (el) =>
+              el.on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openModal("discard-all", null, cx);
+              })
+            )
+            .child(svg("mods/git-graph/icons/discard.svg").size(12))
+        )
+      )
+      // Group shortcut: Changes stages everything, Staged Changes unstages it.
+      // Stopping propagation keeps the header's collapse toggle untouched.
+      .child(
+        h_flex()
+          .id(`tree-group-action-${group.id}`)
+          .flex_none()
+          .p(3)
+          .rounded(4)
+          .cursor_pointer()
+          .hover((s) => s.bg(color(t.selected)))
+          .text_color(color(group.id === "staged" ? t.muted : t.ansi2))
+          .tooltip(group.id === "staged" ? "Unstage all changes" : "Stage all changes")
+          .when(!virtual, (el) =>
+            el.on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (group.id === "staged") this.unstageAll(cx);
+              else this.stageAll(cx);
+            })
+          )
+          .child(
+            svg(group.id === "staged" ? "mods/git-graph/icons/minus.svg" : "mods/git-graph/icons/plus.svg")
+              .size(12)
+          )
+      )
+      .child(
+        div()
+          .min_w(18)
+          .h(16)
+          .px(5)
+          .rounded_full()
+          .flex()
+          .items_center()
+          .justify_center()
+          .bg(color(group.id === "staged" ? t.ansi2 + "33" : t.border))
+          .text_size(9)
+          .font_medium()
+          .text_color(color(group.id === "staged" ? t.ansi2 : t.muted))
+          .child(String(count))
+      );
+  }
+
+  renderWorkingTreeGroup(group, rows, t, cx) {
+    const open = !this.collapsedGroups.has(group.id);
     return v_flex()
       .id(`tree-group-${group.id}`)
       .flex_none()
       .w_full()
-      .child(
-        h_flex()
-          .id(`tree-group-header-${group.id}`)
-          .h(24)
-          .flex_none()
-          .px(8)
-          .gap(6)
-          .items_center()
-          .bg(color(t.raised))
-          .border_b(1)
-          .border_color(color(t.border))
-          .cursor_pointer()
-          .hover((s) => s.bg(color(t.hover)))
-          .tooltip(
-            group.id === "staged"
-              ? `${count} file${count === 1 ? "" : "s"} staged for the next commit\nClick to ${open ? "collapse" : "expand"}`
-              : `${count} file${count === 1 ? "" : "s"} with unstaged changes\nClick to ${open ? "collapse" : "expand"}`
-          )
-          .on_click((_e, cx) => {
-            if (open) this.collapsedGroups.add(group.id);
-            else this.collapsedGroups.delete(group.id);
-            cx.notify();
-          })
-          .child(
-            svg(open ? "mods/git-graph/icons/chevron-down.svg" : "mods/git-graph/icons/chevron-right.svg")
-              .size(10)
-              .flex_none()
-              .text_color(color(t.dim))
-          )
-          .child(div().text_size(11).font_semibold().text_color(color(t.foreground)).child(group.label))
-          .child(div().flex_1())
-          // Discard All mirrors the WIP row's action: it confirms first and can
-          // also delete untracked files. It sits left of the group's +/− so the
-          // destructive action is never adjacent to the count badge.
-          .when(group.id === "changes", (e) =>
-            e.child(
-              h_flex()
-                .id("tree-group-discard-all")
-                .flex_none()
-                .p(3)
-                .rounded(4)
-                .cursor_pointer()
-                .hover((s) => s.bg(color(t.selected)))
-                .text_color(color(t.ansi1))
-                .tooltip("Discard all changes… (cannot be undone)")
-                .on_click((_e, cx) => {
-                  cx.stop_propagation();
-                  this.openModal("discard-all", null, cx);
-                })
-                .child(svg("mods/git-graph/icons/discard.svg").size(12))
-            )
-          )
-          // Group shortcut: Changes stages everything, Staged Changes unstages it.
-          // Stopping propagation keeps the header's collapse toggle untouched.
-          .child(
-            h_flex()
-              .id(`tree-group-action-${group.id}`)
-              .flex_none()
-              .p(3)
-              .rounded(4)
-              .cursor_pointer()
-              .hover((s) => s.bg(color(t.selected)))
-              .text_color(color(group.id === "staged" ? t.muted : t.ansi2))
-              .tooltip(group.id === "staged" ? "Unstage all changes" : "Stage all changes")
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                if (group.id === "staged") this.unstageAll(cx);
-                else this.stageAll(cx);
-              })
-              .child(
-                svg(group.id === "staged" ? "mods/git-graph/icons/minus.svg" : "mods/git-graph/icons/plus.svg")
-                  .size(12)
-              )
-          )
-          .child(
-            div()
-              .min_w(18)
-              .h(16)
-              .px(5)
-              .rounded_full()
-              .flex()
-              .items_center()
-              .justify_center()
-              .bg(color(group.id === "staged" ? t.ansi2 + "33" : t.border))
-              .text_size(9)
-              .font_medium()
-              .text_color(color(group.id === "staged" ? t.ansi2 : t.muted))
-              .child(String(count))
-          )
-      )
+      .child(this.renderWorkingTreeGroupHeader(group, open, t, cx))
       .children(rows.map((row) => this.renderTreeRow(row, t, cx, group.id)));
+  }
+
+  /**
+   * Virtualized file tree used when the flattened row count exceeds
+   * `VIRTUAL_TREE_THRESHOLD`, keeping render time O(viewport) so large
+   * working trees or commits never hit QuickJS's per-frame interrupt budget.
+   */
+  renderVirtualTreeList(items, itemByKey, t, cx) {
+    return v_flex()
+      .id("tree-virtual-wrap")
+      .relative()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .on_size_change((size) => {
+        if (typeof size?.width === "number" && size.width > 0) {
+          this.treeListWidth = size.width;
+        }
+      })
+      .on_mouse_down("left", (event) => {
+        this.lastTreeLeftClickEvent = event;
+      })
+      .child(
+        uniform_list(
+          "tree-virtual-list",
+          items.length,
+          (i) => items[i]?.key || String(i),
+          (range, cx) =>
+            items.slice(range.start, range.end).map((item) => {
+              if (item.kind === "group") {
+                return this.renderWorkingTreeGroupHeader(item.group, item.open, t, cx, { virtual: true });
+              }
+              return this.renderTreeRow(item.row, t, cx, item.group, { virtual: true });
+            })
+        )
+          .size_full()
+          .track_scroll(this.treeListScroll)
+          .on_item_click((key, cx) => {
+            const item = itemByKey.get(key);
+            if (!item) return;
+            if (item.kind === "group") {
+              const zoom = Number(settings()?.zoom) || 1;
+              const ev = this.lastTreeLeftClickEvent;
+              const clickX = typeof ev?.local_position?.x === "number" ? ev.local_position.x / zoom : null;
+              const action = workingTreeGroupHeaderAction(clickX, this.treeListWidth, item.group.id, item.count);
+              if (action === "discard-all") {
+                this.openModal("discard-all", null, cx);
+              } else if (action === "stage-all") {
+                this.stageAll(cx);
+              } else if (action === "unstage-all") {
+                this.unstageAll(cx);
+              } else {
+                if (item.open) this.collapsedGroups.add(item.group.id);
+                else this.collapsedGroups.delete(item.group.id);
+                this.treeCacheVersion++;
+                cx.notify();
+              }
+              return;
+            }
+            const { row, group, rowKey } = item;
+            if (row.isDir) {
+              this.toggleFolder(rowKey, cx);
+              return;
+            }
+            const diffable = isDiffable(row.path, row.file);
+            if (diffable) {
+              this.openDiffTab(row.path, cx, {
+                side: group === "staged" ? "staged" : group === "changes" ? "unstaged" : null,
+              });
+            } else {
+              this.selectedFile = row.path;
+              cx.notify();
+            }
+          })
+          .on_item_secondary_click((key, event, cx) => {
+            const item = itemByKey.get(key);
+            if (!item || item.kind !== "row" || item.row.isDir) return;
+            this.openFileContextMenu(item.row, event, cx);
+          })
+      )
+      .child(Scrollbar.vertical("tree-virtual-list").absolute().inset_0());
   }
 
   renderTreeList(t, cx) {
     if (this.selectedCommit?.isWorkingTree) {
+      const { groups, groupRows, items, itemByKey } = this.getWorkingTreeData();
+      if (items.length > VIRTUAL_TREE_THRESHOLD) {
+        return v_flex()
+          .id("tree-file-list")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .child(this.renderVirtualTreeList(items, itemByKey, t, cx));
+      }
       return v_flex()
         .id("tree-file-list")
         .flex_1()
@@ -6452,16 +6628,11 @@ export default class GitGraph extends View {
             .min_h(0)
             .overflow_y_scrollbar()
             .pb(3)
-            .children(this.workingTreeGroups().map((g) => this.renderWorkingTreeGroup(g, t, cx)))
+            .children(groups.map((g) => this.renderWorkingTreeGroup(g, groupRows.get(g.id) || [], t, cx)))
         );
     }
-    const tree = buildFileTree(this.commitFiles);
-    const rows = flattenFileTree(tree, 0, this.collapsedFolders, []);
-    const folderPaths = this.allFolderPaths(tree);
-    const allCollapsed = folderPaths.length > 0 && folderPaths.every((p) => this.collapsedFolders.has(p));
+    const { rows, folderPaths, allCollapsed, add, del, items, itemByKey } = this.getCommitTreeData();
     const count = this.commitFiles.length;
-    const add = this.commitFiles.reduce((n, f) => n + (f.add || 0), 0);
-    const del = this.commitFiles.reduce((n, f) => n + (f.del || 0), 0);
 
     return v_flex()
       .id("tree-file-list")
@@ -6518,20 +6689,22 @@ export default class GitGraph extends View {
           )
       )
       .child(
-        rows.length
-          ? v_flex()
+        !rows.length
+          ? div()
+              .flex_1()
+              .p(12)
+              .text_size(11)
+              .text_color(color(t.dim))
+              .child("No changed files in this commit")
+          : items.length > VIRTUAL_TREE_THRESHOLD
+          ? this.renderVirtualTreeList(items, itemByKey, t, cx)
+          : v_flex()
               .id("tree-file-rows")
               .flex_1()
               .min_h(0)
               .overflow_y_scrollbar()
               .py(3)
               .children(rows.map((row) => this.renderTreeRow(row, t, cx)))
-          : div()
-              .flex_1()
-              .p(12)
-              .text_size(11)
-              .text_color(color(t.dim))
-              .child("No changed files in this commit")
       );
   }
 

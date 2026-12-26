@@ -25,6 +25,10 @@ import {
   computeLanes,
   buildFileTree,
   flattenFileTree,
+  VIRTUAL_TREE_THRESHOLD,
+  buildVirtualWorkingTreeItems,
+  buildVirtualCommitTreeItems,
+  workingTreeGroupHeaderAction,
   detailsColumns,
   DETAILS_COLUMNS_MIN_WIDTH,
   DETAILS_MESSAGE_MIN_WIDTH,
@@ -3038,4 +3042,68 @@ test("detailsPaneHeight: open keeps both panes a minimum", () => {
   assert.equal(detailsPaneHeight(0, 0.5, 6, 40), 0);
   assert.equal(detailsPaneHeight(Number.NaN, 0.5, 6, 40), 0);
   assert.equal(detailsPaneHeight(40, 0.5, 6, 40), 17);
+});
+
+test("buildVirtualWorkingTreeItems: flattens large groups with unique keys and respects collapse", () => {
+  const files = Array.from({ length: 1000 }, (_, i) => ({
+    path: `data/logs/${String(i).padStart(6, "0")}`,
+    status: "A",
+    add: 1,
+    del: 0,
+  }));
+  const groups = [
+    { id: "staged", label: "Staged Changes", files: [{ path: "src/app.js", status: "M", add: 2, del: 1 }] },
+    { id: "changes", label: "Changes", files },
+  ];
+
+  const { groupRows, items } = buildVirtualWorkingTreeItems(groups, new Set(), new Set());
+  assert.ok(items.length > VIRTUAL_TREE_THRESHOLD);
+  // 2 group headers + 2 staged rows (src, src/app.js) + 1002 changes rows (data, data/logs, 1000 files)
+  assert.equal(items.length, 2 + 2 + 1002);
+  assert.equal(groupRows.get("changes").length, 1002);
+  // Every key must be unique for uniform_list.
+  const keys = new Set(items.map((it) => it.key));
+  assert.equal(keys.size, items.length);
+
+  // Collapsing the Changes group keeps its header and hides its rows.
+  const collapsedGroup = buildVirtualWorkingTreeItems(groups, new Set(["changes"]), new Set());
+  assert.equal(collapsedGroup.items.length, 2 + 2);
+  assert.equal(collapsedGroup.groupRows.get("changes").length, 0);
+
+  // Collapsing `changes:data/logs` hides the 1,000 files under it while keeping the folder row.
+  const collapsedFolder = buildVirtualWorkingTreeItems(groups, new Set(), new Set(["changes:data/logs"]));
+  assert.equal(collapsedFolder.groupRows.get("changes").length, 2);
+  assert.equal(collapsedFolder.items.length, 2 + 2 + 2);
+});
+
+test("buildVirtualCommitTreeItems: keeps dir and file rows at the same path distinct", () => {
+  const rows = flattenFileTree(
+    buildFileTree([
+      { path: "foo", status: "M", add: 1, del: 0 },
+      { path: "foo/bar.js", status: "A", add: 5, del: 0 },
+    ]),
+    0,
+    new Set(),
+    []
+  );
+  const items = buildVirtualCommitTreeItems(rows);
+  const keys = new Set(items.map((it) => it.key));
+  assert.equal(keys.size, items.length);
+  assert.ok(items.some((it) => it.key === "dir:foo"));
+  assert.ok(items.some((it) => it.key === "file:foo"));
+});
+
+test("workingTreeGroupHeaderAction: hit-tests Discard All, Stage/Unstage All, and toggle", () => {
+  // Width 400, count 1000 -> pillWidth = max(18, 4*6 + 10) = 34
+  // actionRight = 400 - 8 - 34 - 6 = 352, actionLeft = 334
+  // discardRight = 328, discardLeft = 310
+  assert.equal(workingTreeGroupHeaderAction(343, 400, "changes", 1000), "stage-all");
+  assert.equal(workingTreeGroupHeaderAction(343, 400, "staged", 1000), "unstage-all");
+  assert.equal(workingTreeGroupHeaderAction(319, 400, "changes", 1000), "discard-all");
+  // Staged Changes has no Discard All icon.
+  assert.equal(workingTreeGroupHeaderAction(319, 400, "staged", 1000), "toggle");
+  // Clicking the label area or invalid coordinates toggles collapse.
+  assert.equal(workingTreeGroupHeaderAction(80, 400, "changes", 1000), "toggle");
+  assert.equal(workingTreeGroupHeaderAction(null, 400, "changes", 1000), "toggle");
+  assert.equal(workingTreeGroupHeaderAction(343, 0, "changes", 1000), "toggle");
 });
