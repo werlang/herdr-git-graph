@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   discardAllPlan,
+  checkoutFailureMessage,
   discardDialogMatches,
   discardFileArgs,
   linkedWorktreePrefixes,
@@ -57,6 +58,27 @@ function gitMaybeFail(dir, ...args) {
     };
   }
 }
+
+test("checkout failure reports Git's reason without discarding WIP", (t) => {
+  const dir = makeRepo(t);
+  write(dir, "file.txt", "original\n");
+  commitAll(dir, "initial");
+  git(dir, "checkout", "-qb", "other");
+  write(dir, "file.txt", "other branch\n");
+  commitAll(dir, "other");
+  git(dir, "checkout", "-q", "main");
+  write(dir, "file.txt", "uncommitted\n");
+
+  const result = gitMaybeFail(dir, "checkout", "--end-of-options", "other");
+  assert.notEqual(result.code, 0);
+  assert.match(checkoutFailureMessage(result), /local changes.*would be overwritten/is);
+  assert.equal(read(dir, "file.txt"), "uncommitted\n");
+  assert.equal(git(dir, "branch", "--show-current").trim(), "main");
+  assert.equal(checkoutFailureMessage({ stdout: " fallback " }), "fallback");
+  assert.equal(checkoutFailureMessage(new Error("execution failed")), "execution failed");
+  assert.equal(checkoutFailureMessage("execution failed"), "execution failed");
+  assert.equal(checkoutFailureMessage({}), "Checkout failed");
+});
 
 function write(dir, path, text) {
   const full = join(dir, path);

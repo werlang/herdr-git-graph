@@ -1,6 +1,10 @@
 // Pure logic functions for Git Graph: ref parsing, topological DAG lane calculation,
 // file tree construction, and diff line formatting.
 
+export function checkoutFailureMessage(result) {
+  return String(result?.stderr || result?.stdout || result?.message || (typeof result === "string" ? result : "")).trim() || "Checkout failed";
+}
+
 /**
  * Resolves the effective repository root given the currently loaded root and a candidate cwd.
  * If cwd is inside currentRoot, currentRoot is preserved so subdirectories don't trigger

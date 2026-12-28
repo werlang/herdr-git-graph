@@ -137,6 +137,7 @@ import {
   hasWorktreeWatchChange,
   clampDetailsShare,
   detailsPaneHeight,
+  checkoutFailureMessage,
 } from "./git-logic.js";
 
 // The details pane and the commit list above it can each be dragged down to this
@@ -3947,7 +3948,19 @@ export default class GitGraph extends View {
           const r = await exec("git", [...NON_INTERACTIVE, "branch", "--end-of-options", name, commit.hash], { cwd: root, on });
           if (r.code === 0) {
             if (doCheckout) {
-              await exec("git", [...NON_INTERACTIVE, "checkout", "--end-of-options", name], { cwd: root, on });
+              try {
+                const checkout = await exec("git", [...NON_INTERACTIVE, "checkout", "--end-of-options", name], { cwd: root, on });
+                if (checkout.code !== 0) throw checkout;
+              } catch (error) {
+                this.closeModal(cx);
+                notify({
+                  title: "Branch created; checkout failed",
+                  body: checkoutFailureMessage(error),
+                  level: "error",
+                });
+                this.refresh(cx);
+                return;
+              }
             }
             this.closeModal(cx);
             notify({ title: "Branch created", body: `Created '${name}' at ${commit.shortHash}`, level: "success" });
@@ -4333,13 +4346,20 @@ export default class GitGraph extends View {
             fail((r.stderr || r.stdout).trim() || "Failed to reset branch");
           }
         } else if (type === "confirm-checkout") {
-          const r = await exec("git", [...NON_INTERACTIVE, "checkout", "--end-of-options", commit.hash], { cwd: root, on });
-          if (r.code === 0) {
+          let checkoutError = null;
+          try {
+            const r = await exec("git", [...NON_INTERACTIVE, "checkout", "--end-of-options", commit.hash], { cwd: root, on });
+            if (r.code !== 0) checkoutError = checkoutFailureMessage(r);
+          } catch (error) {
+            checkoutError = checkoutFailureMessage(error);
+          }
+          if (checkoutError) {
+            fail(checkoutError);
+            notify({ title: "Checkout failed", body: checkoutError, level: "error" });
+          } else {
             this.closeModal(cx);
             notify({ title: "Checked out", body: `Switched to ${commit.shortHash}`, level: "success" });
             this.refresh(cx);
-          } else {
-            fail((r.stderr || r.stdout).trim() || "Checkout failed");
           }
         } else if (type === "confirm-cherry-pick") {
           const r = await exec("git", [...NON_INTERACTIVE, "cherry-pick", "--end-of-options", commit.hash], { cwd: root, on });
@@ -10132,8 +10152,10 @@ export default class GitGraph extends View {
                         notify({ title: "Checked out", body: `Switched to '${bName}'`, level: "success" });
                         this.refresh(cx);
                       } else {
-                        notify({ title: "Git Error", body: (r.stderr || r.stdout).trim(), level: "error" });
+                        notify({ title: "Checkout failed", body: checkoutFailureMessage(r), level: "error" });
                       }
+                    } catch (error) {
+                      notify({ title: "Checkout failed", body: checkoutFailureMessage(error), level: "error" });
                     } finally {
                       this.busy = false;
                       cx.notify();
